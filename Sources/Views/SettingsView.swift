@@ -9,7 +9,8 @@ struct ModelCheckView: View {
             .id([settings.enhancementProvider.rawValue,
                  settings.currentEnhancementBaseURL,
                  settings.currentEnhancementModel,
-                 settings.currentEnhancementApiKey])
+                 settings.currentEnhancementApiKey,
+                 String(settings.usesMLXVLMTransientContext)])
     }
 }
 
@@ -61,6 +62,7 @@ private struct ModelCheckControl: View {
         case .invalidBaseURL: return "Invalid API endpoint URL."
         case .networkTimeout: return "Request timed out. Try again."
         case .noContent: return "The model returned no text."
+        case .unexpectedModelCheckOutput: return error.localizedDescription
         case .httpError(401), .httpError(403): return "Access denied. Check the API key and model permissions."
         case .httpError(404): return "Model or endpoint not found."
         case .httpError(429): return "Rate limit or quota exceeded."

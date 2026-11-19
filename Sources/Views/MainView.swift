@@ -814,6 +814,19 @@ struct MainView: View {
                         }
                     }
 
+                    if settings.enhancementProvider == .custom {
+                        SettingsCardDivider()
+                        SettingsCardRow(label: "MLX-VLM Prompt Caching") {
+                            Toggle("MLX-VLM Prompt Caching", isOn: Binding(
+                                get: { settings.usesMLXVLMTransientContext },
+                                set: { settings.usesMLXVLMTransientContext = $0 }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .help("Enable for an MLX-VLM server that supports transient_context and has APC enabled.")
+                        }
+                    }
+
                     SettingsCardDivider()
 
                     SettingsCardRow(label: "Model") {

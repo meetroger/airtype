@@ -1022,7 +1022,7 @@ class AppState: ObservableObject {
             return .translation(settings.translationTargetLanguage)
         }
         if settings.enhancementEnabled {
-            return .enhancement
+            return .enhancement(activeScene)
         }
         if settings.hasCustomVocabulary {
             return .vocabularyAlignment

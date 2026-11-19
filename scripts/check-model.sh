@@ -7,6 +7,7 @@ fi
 check_dir=$(mktemp -d)
 trap 'rm -rf "$check_dir"' EXIT
 xcrun swiftc -module-cache-path "$check_dir/cache" -parse-as-library \
-    Sources/Services/EnhancementService.swift Tests/ModelCheckChecks.swift \
+    Sources/Services/DictationPersonalization.swift Sources/Services/EnhancementService.swift \
+    Tests/ModelCheckChecks.swift \
     -o "$check_dir/model-checks"
 "$check_dir/model-checks"

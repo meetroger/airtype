@@ -430,6 +430,7 @@ class Settings: ObservableObject {
         static let enhancementBaseURL_azure = "enhancement_base_url_azure"
         static let enhancementBaseURL_cloudflare = "enhancement_base_url_cloudflare"
         static let enhancementBaseURL_custom = "enhancement_base_url_custom"
+        static let mlxVLMEndpoint = "enhancement_mlx_vlm_endpoint"
 
         // Keyboard shortcuts
         static let translateOnLongPress = "translate_on_long_press"
@@ -583,6 +584,10 @@ class Settings: ObservableObject {
     // Custom base URLs for Azure, Cloudflare, Custom
     @Published var enhancementBaseURLs: [EnhancementProvider: String] = [:] {
         didSet { saveEnhancementBaseURLs() }
+    }
+
+    @Published private var mlxVLMEndpoint: String? {
+        didSet { defaults.set(mlxVLMEndpoint, forKey: Keys.mlxVLMEndpoint) }
     }
 
     // MARK: - Floating Window Settings
@@ -787,6 +792,15 @@ class Settings: ObservableObject {
         }
     }
 
+    var enhancementRequestBaseURL: String {
+        currentEnhancementBaseURL.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "/")))
+    }
+
+    var usesMLXVLMTransientContext: Bool {
+        get { enhancementProvider == .custom && mlxVLMEndpoint == enhancementRequestBaseURL }
+        set { mlxVLMEndpoint = newValue ? enhancementRequestBaseURL : nil }
+    }
+
     /// Preferred terminology entered one item per line. Empty lines and
     /// duplicate spellings are ignored while the user's canonical casing is
     /// preserved for the LLM output.
@@ -903,6 +917,7 @@ class Settings: ObservableObject {
             self.enhancementPrompt = Settings.defaultEnhancementPrompt
         }
         self.customVocabulary = defaults.string(forKey: Keys.customVocabulary) ?? ""
+        self.mlxVLMEndpoint = defaults.string(forKey: Keys.mlxVLMEndpoint)
 
         // Initialize per-provider enhancement API keys
         var apiKeys: [EnhancementProvider: String] = [:]
