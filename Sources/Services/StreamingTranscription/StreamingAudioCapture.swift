@@ -176,26 +176,30 @@ class StreamingAudioCapture {
         }
     }
 
-    /// A bounded, independent WAV snapshot. Never decode the file being written.
-    func previewSnapshot() async -> URL? {
+    /// A bounded WAV snapshot once another second of audio has arrived.
+    func previewSnapshot(after byteOffset: UInt64) async -> (url: URL, endByteOffset: UInt64)? {
         await withCheckedContinuation { continuation in
             recordingQueue.async { [weak self] in
-                guard let self, let source = self.recordingURL, self.recordedByteCount >= 32_000 else {
+                let bytesPerSecond: UInt64 = 32_000
+                guard let self, let source = self.recordingURL,
+                      self.recordedByteCount >= byteOffset,
+                      self.recordedByteCount - byteOffset >= bytesPerSecond else {
                     continuation.resume(returning: nil)
                     return
                 }
                 do {
+                    let endByteOffset = self.recordedByteCount
                     let input = try FileHandle(forReadingFrom: source)
                     defer { try? input.close() }
-                    let byteCount = min(self.recordedByteCount, 20 * 32_000)
-                    try input.seek(toOffset: 44 + self.recordedByteCount - byteCount)
+                    let byteCount = min(endByteOffset, 20 * bytesPerSecond)
+                    try input.seek(toOffset: 44 + endByteOffset - byteCount)
                     let pcm = try input.read(upToCount: Int(byteCount)) ?? Data()
-                    guard !pcm.isEmpty else { continuation.resume(returning: nil); return }
+                    guard pcm.count == Int(byteCount) else { continuation.resume(returning: nil); return }
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent("airtype-draft-\(UUID()).wav")
                     var data = Self.wavHeader(dataByteCount: UInt64(pcm.count))
                     data.append(pcm)
                     try data.write(to: url, options: .atomic)
-                    continuation.resume(returning: url)
+                    continuation.resume(returning: (url, endByteOffset))
                 } catch { continuation.resume(returning: nil) }
             }
         }

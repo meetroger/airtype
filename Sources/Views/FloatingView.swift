@@ -66,8 +66,15 @@ struct FloatingView: View {
         .onHover { hovering in
             isHovering = hovering
         }
-        .onChange(of: appState.isReviewing) { reviewing in
-            if reviewing && !isExpanded { toggleExpanded() }
+        .onChange(of: appState.isReviewing) { _, reviewing in
+            if isExpanded {
+                appState.floatingWindowManager.resize(to: expandedSize)
+            } else if reviewing {
+                toggleExpanded()
+            }
+        }
+        .onChange(of: showStreamingText || showsPartialModelText, initial: true) { _, showing in
+            if showing && !isExpanded { toggleExpanded() }
         }
         .onAppear {
             if appState.isReviewing && !isExpanded { toggleExpanded() }
@@ -164,7 +171,7 @@ struct FloatingView: View {
                 idleExpandedView
             }
 
-            if !(appState.isRecording && showStreamingText) {
+            if !(appState.isRecording && showStreamingText) && !showsPartialModelText {
                 Spacer()
             }
 
@@ -222,6 +229,10 @@ struct FloatingView: View {
         appState.isRecording && !appState.partialTranscription.isEmpty
     }
 
+    private var showsPartialModelText: Bool {
+        appState.isProcessing && !appState.partialModelText.isEmpty
+    }
+
     private var recordingExpandedView: some View {
         VStack(spacing: 0) {
             if showStreamingText {
@@ -265,7 +276,8 @@ struct FloatingView: View {
                             .padding(.vertical, 12)
                             .id("streamingText")
                     }
-                    .onChange(of: appState.partialTranscription) { _ in
+                    .onAppear { proxy.scrollTo("streamingText", anchor: .bottom) }
+                    .onChange(of: appState.partialTranscription) {
                         withAnimation(.easeOut(duration: 0.15)) {
                             proxy.scrollTo("streamingText", anchor: .bottom)
                         }
@@ -324,8 +336,24 @@ struct FloatingView: View {
             .padding(.horizontal, 20)
             .padding(.top, 20)
 
-            // Partial transcription preview
-            if !appState.partialTranscription.isEmpty {
+            if showsPartialModelText {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Text(appState.partialModelText)
+                            .font(.system(size: 13))
+                            .foregroundStyle(labelColor)
+                            .lineSpacing(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 12)
+                            .id("modelText")
+                    }
+                    .onAppear { proxy.scrollTo("modelText", anchor: .bottom) }
+                    .onChange(of: appState.partialModelText) {
+                        proxy.scrollTo("modelText", anchor: .bottom)
+                    }
+                }
+            } else if !appState.partialTranscription.isEmpty {
                 ScrollView {
                     Text(appState.partialTranscription)
                         .font(.system(size: 13))

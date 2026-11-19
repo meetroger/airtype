@@ -553,6 +553,18 @@ struct MainView: View {
                 .labelsHidden()
             }
             SettingsCardDivider()
+            Toggle(isOn: $settings.localDraftsEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Live transcription preview")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("Updates recent speech while recording. Uses extra compute. The final transcript uses the complete recording.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .toggleStyle(.switch)
+            SettingsCardDivider()
             SettingsCardRow(label: "Model Repo") {
                 Text(settings.localMLXModel.repoID)
                     .font(.system(size: 10, design: .monospaced))
@@ -670,9 +682,6 @@ struct MainView: View {
                     Toggle("Allow cursor context to be sent to cloud AI", isOn: $settings.allowCloudContext)
                         .disabled(!settings.cursorContextEnabled)
                     Text("Reads up to 400 characters from the original editor, only for this recording. Cloud sharing is off by default. No screen capture or context history is collected.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    Toggle("Local live drafts (MLX)", isOn: $settings.localDraftsEnabled)
-                    Text("Updates recent speech every few seconds. Uses extra compute; final output always transcribes the complete recording.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                     Picker("Output style", selection: $settings.dictationScene) {
                         ForEach(DictationScene.allCases, id: \.rawValue) { scene in

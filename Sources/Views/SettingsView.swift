@@ -68,7 +68,7 @@ private struct ModelCheckControl: View {
         case .httpError(429): return "Rate limit or quota exceeded."
         case .httpError(let code): return "Request failed (HTTP \(code)). Check model compatibility."
         case .apiError: return "Could not connect. Check the endpoint and network."
-        case .invalidResponse: return "The endpoint returned an invalid response."
+        case .invalidResponse, .incompleteStream: return "The endpoint returned an invalid response."
         }
     }
 }

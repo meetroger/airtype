@@ -228,8 +228,8 @@ class AudioRecorder: NSObject, ObservableObject {
         return String(format: "%02d:%02d", minutes, seconds)
     }
 
-    func previewSnapshot() async -> URL? {
-        await audioCapture?.previewSnapshot()
+    func previewSnapshot(after byteOffset: UInt64) async -> (url: URL, endByteOffset: UInt64)? {
+        await audioCapture?.previewSnapshot(after: byteOffset)
     }
 
     func stopRecording() async throws -> URL? {
