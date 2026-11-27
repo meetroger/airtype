@@ -84,6 +84,8 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 }
 
 struct MainView: View {
+    static let windowSize = CGSize(width: 676, height: 700)
+
     @ObservedObject private var editLearning = EditLearningStore.shared
     @ObservedObject var settings: Settings
     @ObservedObject var hotkeyManager: HotkeyManager
@@ -113,7 +115,7 @@ struct MainView: View {
                     if selectedSettingsTab == .general && !hasAccessibility {
                         accessibilityBanner
                     }
-                    if let error = settings.configurationError {
+                    if selectedSettingsTab == .general, let error = settings.configurationError {
                         statusBanner(message: error)
                     }
                     selectedSettingsContent
@@ -121,7 +123,7 @@ struct MainView: View {
                 .padding(24)
             }
         }
-        .frame(width: 520, height: 700)
+        .frame(width: Self.windowSize.width, height: Self.windowSize.height)
         .background(Theme.bg)
         .tint(Theme.brand)
         .onAppear { updateChecker.check() }
@@ -339,9 +341,12 @@ struct MainView: View {
                     openaiTranscriptionSettings
                 }
 
-                SettingsCardDivider()
-
-                transcriptionStatus
+                if let error = settings.configurationError {
+                    SettingsCardDivider()
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.statusOrange)
+                }
             }
 
             SettingsCard {
@@ -501,28 +506,6 @@ struct MainView: View {
         }
     }
 
-    private var transcriptionStatus: some View {
-        HStack(spacing: 6) {
-            if settings.transcriptionProvider.requiresApiKey && settings.currentTranscriptionApiKey.isEmpty {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Theme.statusOrange)
-                Text("API key required")
-                    .foregroundStyle(Theme.textSecondary)
-            } else if settings.transcriptionProvider == .localMLX && !settings.selectedLocalModelInstalled {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Theme.statusOrange)
-                Text("Model install required")
-                    .foregroundStyle(Theme.textSecondary)
-            } else {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(Theme.statusGreen)
-                Text("Ready")
-                    .foregroundStyle(Theme.textSecondary)
-            }
-        }
-        .font(.system(size: 11))
-    }
-
     private var localMLXSettings: some View {
         Group {
             SettingsCardRow(label: "Model") {
@@ -544,34 +527,9 @@ struct MainView: View {
                 .labelsHidden()
             }
             SettingsCardDivider()
-            SettingsCardRow(label: "Compute") {
-                Picker("", selection: $settings.localMLXComputeMode) {
-                    ForEach(LocalMLXComputeMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .labelsHidden()
-            }
-            SettingsCardDivider()
-            Toggle(isOn: $settings.localDraftsEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Live transcription preview")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text("Updates recent speech while recording. Uses extra compute. The final transcript uses the complete recording.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-            }
-            .toggleStyle(.switch)
-            SettingsCardDivider()
-            SettingsCardRow(label: "Model Repo") {
-                Text(settings.localMLXModel.repoID)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-            }
+            Toggle("Live transcription preview", isOn: $settings.localDraftsEnabled)
+                .toggleStyle(.switch)
+                .help("Previews recent speech while recording. The final transcript uses the full recording.")
             SettingsCardDivider()
             SettingsCardRow(label: "Model Files") {
                 HStack(spacing: 8) {
@@ -589,13 +547,6 @@ struct MainView: View {
                     }
                     .disabled(settings.selectedLocalModelInstalled || localModelManager.isInstalling)
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-
-                    Button("Remove") {
-                        Task { await localModelManager.removeSelectedModel(settings: settings) }
-                    }
-                    .disabled(!settings.selectedLocalModelInstalled || localModelManager.isRemoving)
-                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
@@ -616,22 +567,49 @@ struct MainView: View {
                 }
             }
             SettingsCardDivider()
-            SettingsCardRow(label: "Local Path") {
-                HStack(spacing: 8) {
-                    Text(Settings.localModelDirectoryURL(for: settings.localMLXModel).path)
+            SettingsDisclosure(title: "Advanced Local Model Settings") {
+                SettingsCardRow(label: "Compute") {
+                    Picker("", selection: $settings.localMLXComputeMode) {
+                        ForEach(LocalMLXComputeMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                SettingsCardDivider()
+                SettingsCardRow(label: "Model Repo") {
+                    Text(settings.localMLXModel.repoID)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.middle)
-                    Spacer()
-                    Button("Reveal") {
-                        let directoryURL = Settings.localModelDirectoryURL(for: settings.localMLXModel)
-                        if !FileManager.default.fileExists(atPath: directoryURL.path) {
-                            try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                }
+                SettingsCardDivider()
+                SettingsCardRow(label: "Local Path") {
+                    HStack(spacing: 8) {
+                        Text(Settings.localModelDirectoryURL(for: settings.localMLXModel).path)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("Reveal") {
+                            let directoryURL = Settings.localModelDirectoryURL(for: settings.localMLXModel)
+                            if !FileManager.default.fileExists(atPath: directoryURL.path) {
+                                try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                            }
+                            NSWorkspace.shared.activateFileViewerSelecting([directoryURL])
                         }
-                        NSWorkspace.shared.activateFileViewerSelecting([directoryURL])
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
+                }
+                if settings.selectedLocalModelInstalled {
+                    SettingsCardDivider()
+                    Button("Remove Local Model") {
+                        Task { await localModelManager.removeSelectedModel(settings: settings) }
+                    }
+                    .disabled(localModelManager.isRemoving)
                     .controlSize(.small)
                 }
             }
@@ -644,275 +622,291 @@ struct MainView: View {
         SettingsSection(title: "AI Processing", icon: "wand.and.stars") {
             SettingsCard {
                 Toggle(isOn: $settings.enhancementEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Enable enhancement")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Theme.textPrimary)
-                        Text("Improve accuracy, add punctuation, and format text")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.textSecondary)
-                    }
+                    Text("Enhance transcription").frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .toggleStyle(.switch)
-
+                .help("Correct recognition errors, add punctuation, and format text.")
                 SettingsCardDivider()
-
-                SettingsCardRow(label: "Correction Prompt") {
-                    HStack(spacing: 8) {
-                        if !settings.enhancementEnabled {
-                            Text("Enable enhancement to edit")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Theme.textSecondary)
-                        }
-
-                        Button("Edit Prompt…") {
-                            enhancementPromptDraft = settings.enhancementPrompt
-                            isEditingEnhancementPrompt = true
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(!settings.enhancementEnabled)
-                    }
+                Toggle(isOn: $settings.reviewBeforeInsertion) {
+                    Text("Review before inserting").frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }
-
-            SettingsCard {
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("Use nearby cursor text for spelling", isOn: $settings.cursorContextEnabled)
-                    Toggle("Allow cursor context to be sent to cloud AI", isOn: $settings.allowCloudContext)
-                        .disabled(!settings.cursorContextEnabled)
-                    Text("Reads up to 400 characters from the original editor, only for this recording. Cloud sharing is off by default. No screen capture or context history is collected.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    Picker("Output style", selection: $settings.dictationScene) {
-                        ForEach(DictationScene.allCases, id: \.rawValue) { scene in
-                            Text(scene.rawValue).tag(scene.rawValue)
-                        }
-                    }
-                    Text("App overrides: bundle identifier => Chat, Email, Search, or Coding / Prompt")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    TextEditor(text: $settings.appSceneOverrides)
-                        .font(.system(size: 11, design: .monospaced)).frame(height: 55)
-                    Toggle("Review before inserting (with correction learning)", isOn: $settings.reviewBeforeInsertion)
-                    Toggle("Learn corrections made after insertion", isOn: $settings.automaticEditLearningEnabled)
-                    Text("Remembers short word corrections you make in the original editor. Learning stays on this Mac. An Undo notice appears after you stop editing or leave the field. Translation is excluded.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    if editLearning.canUndo {
-                        Button("Undo last learned correction") {
-                            EditLearningTracker.shared.abandon()
-                            editLearning.undoLast()
-                            EditLearningNoticeController.shared.hide()
-                        }
-                    }
-                    if !editLearning.entries.isEmpty {
-                        Text("Automatically learned (\(editLearning.entries.count))")
-                            .font(.system(size: 12, weight: .medium))
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 6) {
-                                ForEach(editLearning.entries) { entry in
-                                    HStack {
-                                        Text("\(entry.pair.from) → \(entry.pair.to)")
-                                            .font(.system(size: 11)).textSelection(.enabled)
-                                        Spacer()
-                                        Button("Remove") {
-                                            EditLearningTracker.shared.abandon()
-                                            editLearning.remove(entry.id)
-                                            EditLearningNoticeController.shared.hide()
-                                        }.controlSize(.small)
-                                    }
-                                }
-                            }
-                        }.frame(maxHeight: 150)
-                        Button("Clear learned corrections") {
-                            EditLearningTracker.shared.abandon()
-                            editLearning.clear()
-                            EditLearningNoticeController.shared.hide()
-                        }.controlSize(.small)
-                    }
-                    Text("Local Correction Pairs").font(.system(size: 12, weight: .medium))
-                    Text("One pair per line: misheard => correct. Exact, case-sensitive matches run locally before AI, even with enhancement off.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    TextEditor(text: $settings.correctionPairs)
-                        .font(.system(size: 12, design: .monospaced)).frame(height: 90)
-                }
-            }
-
-            SettingsCard {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Custom Vocabulary")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Theme.textPrimary)
-                        Spacer()
-                        Text("\(settings.customVocabularyTerms.count) terms")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-
-                    Text("Enter the exact spelling of preferred professional terms, one per line. The AI will use them only when the pronunciation and context match.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textSecondary)
-
-                    ZStack(alignment: .topLeading) {
-                        TextEditor(text: $settings.customVocabulary)
-                            .font(.system(size: 12, design: .monospaced))
-                            .scrollContentBackground(.hidden)
-                            .padding(4)
-                            .frame(height: 110)
-                            .background(Theme.bg)
-                            .clipShape(.rect(cornerRadius: 5))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .stroke(Theme.border, lineWidth: 1)
-                            )
-
-                        if !settings.hasCustomVocabulary {
-                            Text("Claude Code\nOpenAI\nQwen3-ASR")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(Theme.textTertiary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 8)
-                                .allowsHitTesting(false)
-                        }
-                    }
-
-                    Text("Saved automatically. A non-empty list uses the AI provider even when enhancement is disabled.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.textTertiary)
-                }
+                .toggleStyle(.switch)
             }
 
             if settings.enhancementEnabled || settings.translateOnLongPress || settings.hasCustomVocabulary {
-                SettingsCard {
-                    SettingsCardRow(label: "Provider") {
-                        Picker("", selection: $settings.enhancementProvider) {
-                            ForEach(EnhancementProvider.allCases) { provider in
-                                Text(provider.rawValue).tag(provider)
-                            }
-                        }
-                        .labelsHidden()
-                    }
+                primaryLLMSettings
+            }
 
-                    if settings.enhancementProvider.requiresApiKey || settings.enhancementProvider == .custom {
-                        SettingsCardDivider()
-                        SettingsCardRow(label: "API Key") {
-                            HStack(spacing: 6) {
-                                SecureField(settings.enhancementProvider.apiKeyPlaceholder, text: Binding(
-                                    get: { settings.currentEnhancementApiKey },
-                                    set: { settings.currentEnhancementApiKey = $0 }
-                                ))
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 12, design: .monospaced))
-                                apiKeyLink(url: settings.enhancementProvider.apiKeyURL)
-                            }
-                        }
-                    }
-
-                    if settings.enhancementProvider.requiresCustomURL {
-                        SettingsCardDivider()
-                        SettingsCardRow(label: "Base URL") {
-                            TextField(settings.enhancementProvider.baseURL, text: Binding(
-                                get: { settings.currentEnhancementBaseURL },
-                                set: {
-                                    settings.currentEnhancementBaseURL = $0
-                                    availableCustomModels = []
-                                    customModelLoadError = nil
-                                }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                        }
-                    }
-
-                    if settings.enhancementProvider == .custom {
-                        SettingsCardDivider()
-                        SettingsCardRow(label: "MLX-VLM Prompt Caching") {
-                            Toggle("MLX-VLM Prompt Caching", isOn: Binding(
-                                get: { settings.usesMLXVLMTransientContext },
-                                set: { settings.usesMLXVLMTransientContext = $0 }
-                            ))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .help("Enable for an MLX-VLM server that supports transient_context and has APC enabled.")
-                        }
-                    }
-
-                    SettingsCardDivider()
-
-                    SettingsCardRow(label: "Model") {
-                        VStack(alignment: .trailing, spacing: 4) {
-                            HStack(spacing: 6) {
-                                TextField(settings.enhancementProvider.defaultModel, text: Binding(
-                                    get: { settings.currentEnhancementModel },
-                                    set: { settings.currentEnhancementModel = $0 }
-                                ))
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11, design: .monospaced))
-
-                                ModelCheckView(settings: settings)
-
-                                if settings.enhancementProvider == .custom {
-                                    Menu {
-                                        ForEach(availableCustomModels, id: \.self) { model in
-                                            Button(model) { settings.currentEnhancementModel = model }
-                                        }
-                                    } label: {
-                                        Image(systemName: "list.bullet")
-                                    }
-                                    .menuStyle(.borderlessButton)
-                                    .frame(width: 24)
-                                    .disabled(availableCustomModels.isEmpty)
-                                    .help("Select a model returned by the endpoint")
-
-                                    Button(action: loadCustomModels) {
-                                        if isLoadingCustomModels {
-                                            ProgressView().controlSize(.small)
-                                        } else {
-                                            Image(systemName: "arrow.clockwise")
-                                        }
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .disabled(isLoadingCustomModels)
-                                    .help("Load models from /models")
-                                }
-                            }
-
-                            if settings.enhancementProvider == .custom {
-                                if let customModelLoadError {
-                                    Text(customModelLoadError)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(Theme.statusRed)
-                                } else if !availableCustomModels.isEmpty {
-                                    Text("\(availableCustomModels.count) models available")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(Theme.textSecondary)
-                                }
-                            }
-                        }
-                    }
-
-                    SettingsCardDivider()
-
-                    enhancementStatus
+            SettingsCard {
+                SettingsDisclosure(title: "Fallback LLM") {
+                    backupLLMSettings
+                }
+                SettingsCardDivider()
+                SettingsDisclosure(title: "Vocabulary & Replacements") {
+                    vocabularySettings
+                }
+                SettingsCardDivider()
+                SettingsDisclosure(title: "Advanced AI Settings") {
+                    advancedAISettings
                 }
             }
         }
     }
 
-    private var enhancementStatus: some View {
-        HStack(spacing: 6) {
+    private var primaryLLMSettings: some View {
+        SettingsCard {
+            SettingsCardRow(label: "Primary Provider", horizontal: true) {
+                Picker("Primary Provider", selection: $settings.enhancementProvider) {
+                    ForEach(EnhancementProvider.allCases) { provider in
+                        Text(provider.rawValue).tag(provider)
+                    }
+                }
+                .labelsHidden()
+            }
+
+            if settings.enhancementProvider.requiresApiKey || settings.enhancementProvider == .custom {
+                SettingsCardRow(label: "API Key", horizontal: true) {
+                    HStack(spacing: 6) {
+                        SecureField(settings.enhancementProvider.apiKeyPlaceholder, text: Binding(
+                            get: { settings.currentEnhancementApiKey },
+                            set: { settings.currentEnhancementApiKey = $0 }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        apiKeyLink(url: settings.enhancementProvider.apiKeyURL)
+                    }
+                }
+            }
+
+            if settings.enhancementProvider.requiresCustomURL {
+                SettingsCardRow(label: "Base URL", horizontal: true) {
+                    TextField(settings.enhancementProvider.baseURL, text: Binding(
+                        get: { settings.currentEnhancementBaseURL },
+                        set: {
+                            settings.currentEnhancementBaseURL = $0
+                            availableCustomModels = []
+                            customModelLoadError = nil
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                }
+            }
+
+            SettingsCardRow(label: "Model", horizontal: true) {
+                VStack(alignment: .trailing, spacing: 4) {
+                    HStack(spacing: 6) {
+                        TextField(settings.enhancementProvider.defaultModel, text: Binding(
+                            get: { settings.currentEnhancementModel },
+                            set: { settings.currentEnhancementModel = $0 }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+
+                        ModelCheckView(settings: settings)
+
+                        if settings.enhancementProvider == .custom {
+                            Menu {
+                                ForEach(availableCustomModels, id: \.self) { model in
+                                    Button(model) { settings.currentEnhancementModel = model }
+                                }
+                            } label: {
+                                Image(systemName: "list.bullet")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .frame(width: 24)
+                            .disabled(availableCustomModels.isEmpty)
+                            .help("Select a model returned by the endpoint")
+
+                            Button(action: loadCustomModels) {
+                                if isLoadingCustomModels {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(isLoadingCustomModels)
+                            .help("Load models from /models")
+                        }
+                    }
+
+                    if settings.enhancementProvider == .custom {
+                        if let customModelLoadError {
+                            Text(customModelLoadError)
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.statusRed)
+                        } else if !availableCustomModels.isEmpty {
+                            Text("\(availableCustomModels.count) models available")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                }
+            }
+
             if settings.enhancementProvider.requiresApiKey && settings.currentEnhancementApiKey.isEmpty {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Label("API key required", systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 11))
                     .foregroundStyle(Theme.statusOrange)
-                Text("\(settings.enhancementProvider.rawValue) API key required")
-                    .foregroundStyle(Theme.textSecondary)
-            } else {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(Theme.statusGreen)
-                Text("Using \(settings.enhancementProvider.rawValue)")
-                    .foregroundStyle(Theme.textSecondary)
             }
         }
-        .font(.system(size: 11))
+    }
+
+    @ViewBuilder
+    private var backupLLMSettings: some View {
+        SettingsCardRow(label: "Provider", horizontal: true) {
+            Picker("Fallback Provider", selection: $settings.backupLLMProvider) {
+                Text("Off").tag(nil as EnhancementProvider?)
+                ForEach(EnhancementProvider.allCases) { provider in
+                    Text(provider.rawValue).tag(Optional(provider))
+                }
+            }
+            .labelsHidden()
+        }
+
+        if let provider = settings.backupLLMProvider {
+            Text("AirType sends the transcript to this provider if the primary request fails.")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textSecondary)
+            if provider.requiresCustomURL {
+                SettingsCardRow(label: "Base URL", horizontal: true) {
+                    TextField(provider.baseURL, text: $settings.backupLLMBaseURL)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                }
+            }
+            if provider.requiresApiKey || provider == .custom {
+                SettingsCardRow(label: "API Key", horizontal: true) {
+                    HStack(spacing: 6) {
+                        SecureField(provider.apiKeyPlaceholder, text: $settings.backupLLMAPIKey)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                        apiKeyLink(url: provider.apiKeyURL)
+                    }
+                }
+            }
+            if provider == .claude {
+                claudeWorkspaceField($settings.backupClaudeWorkspaceID)
+            }
+            SettingsCardRow(label: "Model", horizontal: true) {
+                HStack(spacing: 6) {
+                    TextField(provider.defaultModel, text: $settings.backupLLMModel)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                    ModelCheckView(settings: settings, checksBackup: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var vocabularySettings: some View {
+        SettingsCardRow(label: "Preferred Spellings") {
+            Text("Enter one term per line. The model uses matching spellings even if enhancement is off.")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textSecondary)
+            settingsTextEditor($settings.customVocabulary, height: 100)
+                .accessibilityLabel("Preferred spellings")
+        }
+        SettingsCardRow(label: "Local Replacements") {
+            Text("Enter one exact, case-sensitive pair per line, in the form misheard => correct.")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textSecondary)
+            settingsTextEditor($settings.correctionPairs, height: 80)
+                .accessibilityLabel("Local replacements")
+        }
+        SettingsCardDivider()
+        Toggle("Learn corrections made after insertion", isOn: $settings.automaticEditLearningEnabled)
+        Text("Learns short corrections in the editor and stores them on this Mac.")
+            .font(.system(size: 11)).foregroundStyle(.secondary)
+        if editLearning.canUndo {
+            Button("Undo last learned correction") {
+                EditLearningTracker.shared.abandon()
+                editLearning.undoLast()
+                EditLearningNoticeController.shared.hide()
+            }
+        }
+        if !editLearning.entries.isEmpty {
+            Text("Automatically learned (\(editLearning.entries.count))")
+                .font(.system(size: 12, weight: .medium))
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(editLearning.entries) { entry in
+                        HStack {
+                            Text("\(entry.pair.from) → \(entry.pair.to)")
+                                .font(.system(size: 11)).textSelection(.enabled)
+                            Spacer()
+                            Button("Remove") {
+                                EditLearningTracker.shared.abandon()
+                                editLearning.remove(entry.id)
+                                EditLearningNoticeController.shared.hide()
+                            }.controlSize(.small)
+                        }
+                    }
+                }
+            }.frame(maxHeight: 150)
+            Button("Clear learned corrections") {
+                EditLearningTracker.shared.abandon()
+                editLearning.clear()
+                EditLearningNoticeController.shared.hide()
+            }.controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private var advancedAISettings: some View {
+        if settings.enhancementProvider == .claude {
+            claudeWorkspaceField($settings.enhancementClaudeWorkspaceID)
+            SettingsCardDivider()
+        }
+        SettingsCardRow(label: "Correction Prompt") {
+            Button("Edit Prompt…") {
+                enhancementPromptDraft = settings.enhancementPrompt
+                isEditingEnhancementPrompt = true
+            }
+            .controlSize(.small)
+            .disabled(!settings.enhancementEnabled)
+        }
+        SettingsCardDivider()
+        Toggle("Use nearby cursor text for spelling", isOn: $settings.cursorContextEnabled)
+        Toggle("Allow cursor context to be sent to cloud AI", isOn: $settings.allowCloudContext)
+            .disabled(!settings.cursorContextEnabled)
+        Text("Reads up to 400 characters near the cursor for this recording.")
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.textSecondary)
+        SettingsCardDivider()
+        Picker("Output style", selection: $settings.dictationScene) {
+            ForEach(DictationScene.allCases, id: \.rawValue) { scene in
+                Text(scene.rawValue).tag(scene.rawValue)
+            }
+        }
+        SettingsCardRow(label: "App Overrides") {
+            Text("Enter a bundle identifier followed by => Chat, Email, Search, or Coding / Prompt.")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textSecondary)
+            settingsTextEditor($settings.appSceneOverrides, height: 55)
+                .accessibilityLabel("App overrides")
+        }
+    }
+
+    private func claudeWorkspaceField(_ workspaceID: Binding<String>) -> some View {
+        SettingsCardRow(label: "Claude Workspace ID", horizontal: true) {
+            TextField("Required for keys without a workspace scope", text: workspaceID)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11, design: .monospaced))
+        }
+    }
+
+    private func settingsTextEditor(_ text: Binding<String>, height: CGFloat) -> some View {
+        TextEditor(text: text)
+            .font(.system(size: 12, design: .monospaced))
+            .scrollContentBackground(.hidden)
+            .padding(4)
+            .frame(height: height)
+            .background(Theme.bg)
+            .clipShape(.rect(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
     }
 
     private func loadCustomModels() {
@@ -1232,17 +1226,54 @@ struct SettingsCard<Content: View>: View {
     }
 }
 
+private struct SettingsDisclosure<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+    @State private var isExpanded = false
+
+    init(title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                content
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 10)
+        } label: {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.textPrimary)
+        }
+    }
+}
+
 struct SettingsCardRow<Content: View>: View {
     let label: String
+    var horizontal = false
     @ViewBuilder let content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Theme.textSecondary)
-            content
+        if horizontal {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                labelText.frame(width: 120, alignment: .leading)
+                content.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                labelText
+                content
+            }
         }
+    }
+
+    private var labelText: some View {
+        Text(label)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Theme.textSecondary)
     }
 }
 

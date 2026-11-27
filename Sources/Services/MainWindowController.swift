@@ -40,10 +40,11 @@ class MainWindowController {
         )
 
         let hostingView = NSHostingView(rootView: mainView)
-        hostingView.frame = NSRect(x: 0, y: 0, width: 520, height: 700)
+        let contentRect = NSRect(origin: .zero, size: MainView.windowSize)
+        hostingView.frame = contentRect
 
         let newWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 700),
+            contentRect: contentRect,
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false

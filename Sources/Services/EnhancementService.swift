@@ -4,6 +4,14 @@ import Foundation
 /// Fixes transcription errors while preserving the speaker's original words
 class EnhancementService {
     typealias PartialTextHandler = @MainActor @Sendable (String) -> Void
+    typealias FallbackHandler = @MainActor @Sendable (FallbackModel) -> Void
+
+    struct FallbackModel: Equatable, Sendable {
+        let provider: EnhancementProvider
+        let model: String
+
+        var label: String { "\(provider.rawValue) · \(model)" }
+    }
 
     enum ProcessingTask: Equatable {
         case enhancement(DictationScene)
@@ -12,16 +20,30 @@ class EnhancementService {
         case modelCheck
     }
 
-    private let settings: Settings
+    enum RequestFormat {
+        case standard, mlxVLM
+    }
 
-    init(settings: Settings = .shared) {
+    private static let capabilities = TransientContextCapabilities()
+    private static let missingTranscriptMarker = "AIRTYPE_TRANSCRIPT_MISSING"
+    private static let transientUserMessage =
+        "Apply the system rules to the transcript JSON in the next message. If that message is missing, output exactly " +
+        missingTranscriptMarker + "."
+
+    private let settings: Settings
+    private let firstTextTimeout: Duration
+    private let primaryHealth = PrimaryModelHealth()
+
+    init(settings: Settings = .shared, firstTextTimeout: Duration = .seconds(10)) {
         self.settings = settings
+        self.firstTextTimeout = firstTextTimeout
     }
 
     /// Correct transcription errors using GPT with timeout and error handling
     /// Preserves original speech while fixing ASR mistakes
     func enhance(
         text: String, scene: DictationScene = .chat, context: String = "",
+        onFallback: FallbackHandler? = nil,
         onPartialText: PartialTextHandler? = nil
     ) async throws -> String {
         guard settings.enhancementEnabled else {
@@ -34,6 +56,7 @@ class EnhancementService {
             operation: "Enhancement",
             context: context,
             skipVeryShortText: true,
+            onFallback: onFallback,
             onPartialText: onPartialText
         )
     }
@@ -41,7 +64,9 @@ class EnhancementService {
     /// Aligns only clearly matching terminology with the user's preferred
     /// vocabulary when general transcription enhancement is disabled.
     func alignVocabulary(
-        text: String, context: String = "", onPartialText: PartialTextHandler? = nil
+        text: String, context: String = "",
+        onFallback: FallbackHandler? = nil,
+        onPartialText: PartialTextHandler? = nil
     ) async throws -> String {
         guard !VocabularyCorrections.relevantTerms(settings.customVocabularyTerms, in: text).isEmpty else {
             return text
@@ -53,6 +78,7 @@ class EnhancementService {
             operation: "Vocabulary alignment",
             context: context,
             skipVeryShortText: false,
+            onFallback: onFallback,
             onPartialText: onPartialText
         )
     }
@@ -61,6 +87,7 @@ class EnhancementService {
     /// is disabled, the prompt performs direct translation without correction rules.
     func translate(
         text: String, to targetLanguage: TranslationTargetLanguage, context: String = "",
+        onFallback: FallbackHandler? = nil,
         onPartialText: PartialTextHandler? = nil
     ) async throws -> String {
         try await process(
@@ -69,38 +96,135 @@ class EnhancementService {
             operation: "Translation",
             context: context,
             skipVeryShortText: false,
+            onFallback: onFallback,
             onPartialText: onPartialText
         )
     }
 
-    /// Warms the local model and the prompt used by the upcoming dictation.
+    /// Detects the request format and warms a local or private-network model while recording.
     func prewarm(for task: ProcessingTask) async throws {
-        guard supportsLocalPrewarming else { return }
+        let connection = try modelConnection()
+        if await primaryHealth.isUnavailable(connection) {
+            throw EnhancementError.primaryModelUnavailable
+        }
+        let format = try await requestFormat(for: connection)
+        guard connection.canPrewarm else { return }
 
         // MLX-VLM can place the checkpoint on the first request. Older
         // hybrid caches infer the boundary from two different suffixes.
-        let markers = settings.usesMLXVLMTransientContext ? ["A"] : ["A", "B"]
+        let markers = format == .standard && connection.isLoopback ? ["A", "B"] : ["A"]
         for marker in markers {
-            try Task.checkCancellation()
             _ = try await process(
                 text: marker,
                 task: task,
                 operation: "Local LLM prewarm \(marker)",
                 skipVeryShortText: false,
                 maxCompletionTokens: 1,
-                acceptsEmptyOutput: true
+                acceptsEmptyOutput: true,
+                prepared: (connection, format)
             )
         }
     }
 
-    /// Uses the production request path with synthetic text and no personal context.
-    func checkModel() async throws {
-        _ = try await process(
-            text: "Connection check.",
-            task: .modelCheck,
-            operation: "Model check",
-            skipVeryShortText: false
+    /// Private endpoints may expose readiness without running inference.
+    @MainActor func refreshPrimaryHealth() async {
+        guard let connection = try? modelConnection(), connection.canPrewarm else { return }
+        await primaryHealth.refresh(connection)
+    }
+
+    /// Refreshes capability detection with synthetic text and no personal context.
+    @discardableResult
+    func checkModel(usingBackup: Bool = false) async throws -> RequestFormat {
+        let connection: ModelConnection
+        if usingBackup {
+            connection = try backupModelConnection()
+        } else {
+            connection = try modelConnection()
+        }
+        let format = try await requestFormat(for: connection, refresh: true)
+        if format == .standard {
+            _ = try await process(
+                text: "Connection check.",
+                task: .modelCheck,
+                operation: "Model check",
+                skipVeryShortText: false,
+                prepared: (connection, format)
+            )
+        }
+        return format
+    }
+
+    private func modelConnection() throws -> ModelConnection {
+        try modelConnection(
+            provider: settings.enhancementProvider, baseURL: settings.enhancementRequestBaseURL,
+            model: settings.currentEnhancementModel, apiKey: settings.currentEnhancementApiKey,
+            claudeWorkspaceID: settings.enhancementClaudeWorkspaceID, canProbe: true
         )
+    }
+
+    private func backupModelConnection() throws -> ModelConnection {
+        guard let provider = settings.backupLLMProvider else { throw EnhancementError.invalidBaseURL }
+        return try modelConnection(
+            provider: provider, baseURL: settings.backupLLMBaseURL,
+            model: settings.backupLLMModel, apiKey: settings.backupLLMAPIKey,
+            claudeWorkspaceID: settings.backupClaudeWorkspaceID, canProbe: false
+        )
+    }
+
+    private func modelConnection(
+        provider: EnhancementProvider, baseURL: String, model: String, apiKey: String,
+        claudeWorkspaceID: String, canProbe: Bool
+    ) throws -> ModelConnection {
+        let apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty || !provider.requiresApiKey else { throw EnhancementError.noAPIKey }
+        let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { throw EnhancementError.noModel }
+        let normalized = baseURL.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "/")))
+        let path = provider == .claude ? "messages" : "chat/completions"
+        guard let url = URL(string: "\(normalized)/\(path)"),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty, url.query == nil, url.fragment == nil else {
+            throw EnhancementError.invalidBaseURL
+        }
+        return ModelConnection(url: url, model: model, apiKey: apiKey, provider: provider,
+                               claudeWorkspaceID: provider == .claude ? claudeWorkspaceID.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+                               canProbe: canProbe && provider == .custom)
+    }
+
+    private func requestFormat(for connection: ModelConnection, refresh: Bool = false) async throws -> RequestFormat {
+        try Task.checkCancellation()
+        guard connection.canProbe else { return .standard }
+        let supported = await Self.capabilities.supportsTransientContext(for: connection, refresh: refresh)
+        try Task.checkCancellation()
+        return supported ? .mlxVLM : .standard
+    }
+
+    fileprivate static func probeTransientContext(on connection: ModelConnection) async -> Bool {
+        let marker = "AirType-\(Int.random(in: 10_000_000...99_999_999))"
+        do {
+            let payload = TranscriptInput(transcript: marker, referenceContext: nil, preferredTerms: nil, task: nil)
+            let json = try JSONEncoder().encode(payload)
+            let body = ChatCompletionRequest(
+                model: connection.model,
+                messages: [
+                    ChatMessage(role: connection.systemRole, content:
+                        "Return only the exact value of the transcript field in the supplied JSON, with no quotes or formatting."),
+                    ChatMessage(role: "user", content: transientUserMessage)
+                ],
+                temperature: connection.temperature,
+                maxCompletionTokens: 96,
+                transientContext: String(decoding: json, as: UTF8.self),
+                stream: true
+            )
+            // A heartbeat or reasoning-only stream must not hold up negotiation.
+            let output = try await FirstModelTextDeadline.run(timeout: .seconds(6)) { _ in
+                try await complete(body, on: connection, operation: "Model check",
+                                   isModelCheck: true, timeout: 6)
+            }
+            return output?.trimmingCharacters(in: .whitespacesAndNewlines) == marker
+        } catch {
+            return false
+        }
     }
 
     private func process(
@@ -111,6 +235,8 @@ class EnhancementService {
         skipVeryShortText: Bool,
         maxCompletionTokens: Int = 2048,
         acceptsEmptyOutput: Bool = false,
+        prepared: (ModelConnection, RequestFormat)? = nil,
+        onFallback: FallbackHandler? = nil,
         onPartialText: PartialTextHandler? = nil
     ) async throws -> String {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -118,54 +244,123 @@ class EnhancementService {
             return trimmedText
         }
 
-        guard !settings.currentEnhancementApiKey.isEmpty || !settings.enhancementProvider.requiresApiKey else {
-            throw EnhancementError.noAPIKey
+        @Sendable func attempt(
+            _ connection: ModelConnection, format: RequestFormat, deadline: FirstModelTextDeadline? = nil
+        ) async throws -> String {
+            try await processRequest(
+                text: text, trimmedText: trimmedText, task: task, operation: operation, context: context,
+                maxCompletionTokens: maxCompletionTokens, acceptsEmptyOutput: acceptsEmptyOutput,
+                onPartialText: onPartialText, connection: connection, format: format, deadline: deadline
+            )
+        }
+        if let prepared {
+            return try await attempt(prepared.0, format: prepared.1)
+        }
+
+        let backup = try? backupModelConnection()
+        var primary: ModelConnection?
+        do {
+            let connection = try modelConnection()
+            primary = connection
+            if await primaryHealth.isUnavailable(connection) {
+                throw EnhancementError.primaryModelUnavailable
+            }
+            return try await FirstModelTextDeadline.run(timeout: firstTextTimeout) { deadline in
+                let format = try await self.requestFormat(for: connection)
+                return try await attempt(connection, format: format, deadline: deadline)
+            }
+        } catch {
+            try Task.checkCancellation()
+            if case EnhancementError.firstTextTimeout = error {
+                debugLog("\(operation): primary model timed out before returning text")
+            }
+            if case EnhancementError.primaryModelUnavailable = error {
+                debugLog("\(operation): skipping primary model after a failed health check")
+            }
+            guard !(error is CancellationError), let backup, !backup.matchesDestination(of: primary) else {
+                throw error
+            }
+            await onPartialText?("")
+            try Task.checkCancellation()
+            debugLog("\(operation): switching to fallback \(backup.provider.rawValue) · \(backup.model)")
+            await onFallback?(FallbackModel(provider: backup.provider, model: backup.model))
+            return try await FirstModelTextDeadline.run(timeout: firstTextTimeout) { deadline in
+                try await attempt(backup, format: .standard, deadline: deadline)
+            }
+        }
+    }
+
+    private func processRequest(
+        text: String, trimmedText: String, task: ProcessingTask, operation: String, context: String,
+        maxCompletionTokens: Int, acceptsEmptyOutput: Bool, onPartialText: PartialTextHandler?,
+        connection: ModelConnection, format: RequestFormat, deadline: FirstModelTextDeadline?
+    ) async throws -> String {
+        try Task.checkCancellation()
+
+        let isModelCheck = task == .modelCheck
+        let allowedContext = !isModelCheck && settings.cursorContextEnabled && (connection.isLoopback || settings.allowCloudContext)
+            ? DictationContext.sanitize(context) : ""
+        let usesTerms = !isModelCheck && !acceptsEmptyOutput
+        let learnedTerms = usesTerms ? await MainActor.run { EditLearningStore.shared.entries.map { $0.pair.to } } : []
+        let terms = usesTerms ? VocabularyCorrections.relevantTerms(settings.customVocabularyTerms + learnedTerms, in: text) : []
+        let streams = deadline != nil || onPartialText != nil
+        let body = try completionBody(
+            text: text, task: task, context: allowedContext, terms: terms, connection: connection, format: format,
+            maxCompletionTokens: maxCompletionTokens,
+            streams: streams || (acceptsEmptyOutput && (format == .mlxVLM || connection.prewarmsOverNetwork))
+        )
+        let enhancedText: String?
+        do {
+            let response = try await Self.complete(body, on: connection, operation: operation, isModelCheck: isModelCheck,
+                                                   timeout: acceptsEmptyOutput ? 15 : 60,
+                                                   deadline: deadline, onPartialText: onPartialText)
+            let result = response?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if format == .mlxVLM, !acceptsEmptyOutput,
+               result.isEmpty || (result != trimmedText && Self.isMissingTranscriptReply(result)) {
+                throw EnhancementError.transientContextRejected
+            }
+            enhancedText = response
+        } catch EnhancementError.transientContextRejected where format == .mlxVLM {
+            await Self.capabilities.invalidate(connection)
+            try Task.checkCancellation()
+            let fallback = try completionBody(
+                text: text, task: task, context: allowedContext, terms: terms, connection: connection, format: .standard,
+                maxCompletionTokens: maxCompletionTokens, streams: streams
+            )
+            enhancedText = try await Self.complete(fallback, on: connection, operation: operation, isModelCheck: isModelCheck,
+                                                   timeout: acceptsEmptyOutput ? 15 : 60,
+                                                   deadline: deadline, onPartialText: onPartialText)
         }
 
         try Task.checkCancellation()
-
-        let baseURL = settings.enhancementRequestBaseURL
-        guard let url = URL(string: "\(baseURL)/chat/completions") else {
-            throw EnhancementError.invalidBaseURL
+        let result = enhancedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if result.isEmpty {
+            if acceptsEmptyOutput { return "" }
+            throw EnhancementError.noContent
         }
+        try deadline?.receivedText()
+        return result
+    }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        if !settings.currentEnhancementApiKey.isEmpty {
-            request.setValue("Bearer \(settings.currentEnhancementApiKey)", forHTTPHeaderField: "Authorization")
-        }
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 60  // 1 minute timeout
-
-        let enhancementModel = settings.currentEnhancementModel
-
-        // GPT-5 models use "developer" role instead of "system"
-        let systemRole = enhancementModel.hasPrefix("gpt-5") ? "developer" : "system"
-
-        // GPT-6's default reasoning mode rejects custom temperature. Omit it so
-        // the API uses its default, including provider-qualified model IDs.
-        let modelName = enhancementModel.split(separator: "/").last.map(String.init)?.lowercased() ?? ""
-        let supportsTemperature = !modelName.hasPrefix("gpt-6")
-            && !enhancementModel.contains("mini") && !enhancementModel.contains("nano")
-
-        let isModelCheck = task == .modelCheck
-        let usesTransientContext = settings.usesMLXVLMTransientContext
+    private func completionBody(
+        text: String, task: ProcessingTask, context: String, terms: [String],
+        connection: ModelConnection, format: RequestFormat, maxCompletionTokens: Int, streams: Bool
+    ) throws -> ChatCompletionRequest {
+        let usesTransientContext = format == .mlxVLM
         let transientTask = usesTransientContext ? makeTransientTask(for: task) : nil
-        let allowedContext = !isModelCheck && settings.cursorContextEnabled && (supportsLocalPrewarming || settings.allowCloudContext)
-            ? DictationContext.sanitize(context) : ""
-        let learnedTerms = isModelCheck ? [] : await MainActor.run { EditLearningStore.shared.entries.map { $0.pair.to } }
-        let terms = isModelCheck ? [] : VocabularyCorrections.relevantTerms(settings.customVocabularyTerms + learnedTerms, in: text)
+        let usesVocabularySuffix = usesTransientContext || (task != .modelCheck && connection.canPrewarm)
         let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
         let transcriptData = try encoder.encode(TranscriptInput(
             transcript: text,
-            referenceContext: allowedContext.isEmpty ? nil : allowedContext,
-            preferredTerms: usesTransientContext && !terms.isEmpty ? terms : nil,
+            referenceContext: context.isEmpty ? nil : context,
+            preferredTerms: usesVocabularySuffix && !terms.isEmpty ? terms : nil,
             task: transientTask
         ))
         let transcriptJSON = String(decoding: transcriptData, as: UTF8.self)
 
         let vocabularyRules: String
-        if usesTransientContext {
+        if usesVocabularySuffix {
             vocabularyRules = preferredVocabularyRules + "\nRead the canonical terms from the optional preferredTerms array in the transcript JSON."
         } else if terms.isEmpty {
             vocabularyRules = ""
@@ -189,46 +384,75 @@ class EnhancementService {
         \(taskRules)
         """
 
-        let userMessage = usesTransientContext
-            ? "Apply the system rules to the transcript JSON in the next message."
-            : transcriptJSON
-        let requestBody = ChatCompletionRequest(
-            model: enhancementModel,
+        return ChatCompletionRequest(
+            model: connection.model,
             messages: [
-                ChatMessage(role: systemRole, content: systemPrompt),
-                ChatMessage(role: "user", content: userMessage)
+                ChatMessage(role: connection.systemRole, content: systemPrompt),
+                ChatMessage(role: "user", content: usesTransientContext ? Self.transientUserMessage : transcriptJSON)
             ],
-            temperature: supportsTemperature ? 0.1 : nil,
+            temperature: connection.temperature,
             maxCompletionTokens: maxCompletionTokens,
             transientContext: usesTransientContext ? transcriptJSON : nil,
-            stream: onPartialText == nil ? nil : true
+            stream: streams ? true : nil
         )
+    }
 
-        request.httpBody = try encoder.encode(requestBody)
+    private static func complete(
+        _ body: ChatCompletionRequest, on connection: ModelConnection, operation: String,
+        isModelCheck: Bool, timeout: TimeInterval = 60, deadline: FirstModelTextDeadline? = nil,
+        onPartialText: PartialTextHandler? = nil
+    ) async throws -> String? {
+        var request = URLRequest(url: connection.url, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        let encoder = JSONEncoder()
+        if connection.usesClaudeAPI {
+            request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
+            if !connection.claudeWorkspaceID.isEmpty {
+                request.setValue(connection.claudeWorkspaceID, forHTTPHeaderField: "anthropic-workspace-id")
+            }
+            request.httpBody = try encoder.encode(ClaudeMessagesRequest(body))
+        } else {
+            request.httpBody = try encoder.encode(body)
+        }
+        if !connection.apiKey.isEmpty {
+            request.setValue("Bearer \(connection.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let usesTransientContext = body.transientContext != nil
 
-        let enhancedText: String?
         do {
-            if let onPartialText {
+            if body.stream == true {
                 request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
                 let (bytes, response) = try await URLSession.shared.bytes(for: request)
                 defer { bytes.task.cancel() }
-                guard let http = response as? HTTPURLResponse else { throw EnhancementError.invalidResponse }
-                if http.statusCode == 200, http.mimeType == "text/event-stream" {
-                    enhancedText = try await readCompletionStream(bytes, operation: operation, onPartialText: onPartialText)
-                } else {
+                return try await withTaskCancellationHandler {
+                    guard let http = response as? HTTPURLResponse else { throw EnhancementError.invalidResponse }
+                    if http.statusCode == 200, http.mimeType == "text/event-stream" {
+                        return try await readCompletionStream(bytes, operation: operation, isModelCheck: isModelCheck,
+                                                              usesTransientContext: usesTransientContext,
+                                                              usesClaudeAPI: connection.usesClaudeAPI,
+                                                              deadline: deadline,
+                                                              onPartialText: onPartialText)
+                    }
                     // Some compatible servers return a complete JSON response even with stream enabled.
                     var data = Data()
                     for try await byte in bytes { data.append(byte) }
-                    enhancedText = try decodeCompletion(data, response: response, operation: operation, isModelCheck: isModelCheck)
+                    return try decodeCompletion(data, response: response, operation: operation, isModelCheck: isModelCheck,
+                                                usesClaudeAPI: connection.usesClaudeAPI,
+                                                usesTransientContext: usesTransientContext)
+                } onCancel: {
+                    bytes.task.cancel()
                 }
-            } else {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                enhancedText = try decodeCompletion(data, response: response, operation: operation, isModelCheck: isModelCheck)
             }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return try decodeCompletion(data, response: response, operation: operation, isModelCheck: isModelCheck,
+                                        usesClaudeAPI: connection.usesClaudeAPI,
+                                        usesTransientContext: usesTransientContext)
         } catch let error as URLError {
             switch error.code {
             case .cancelled:
-                throw CancellationError()
+                try Task.checkCancellation()
+                throw EnhancementError.apiError("The network request was cancelled.")
             case .timedOut:
                 throw EnhancementError.networkTimeout
             case .notConnectedToInternet, .networkConnectionLost:
@@ -237,38 +461,21 @@ class EnhancementService {
                 throw EnhancementError.apiError("Network error: \(error.localizedDescription)")
             }
         }
-
-        try Task.checkCancellation()
-        guard let enhancedText else {
-            if acceptsEmptyOutput { return "" }
-            throw EnhancementError.noContent
-        }
-
-        let result = enhancedText.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // If enhancement returned empty, use original
-        if result.isEmpty {
-            if isModelCheck { throw EnhancementError.noContent }
-            if acceptsEmptyOutput { return "" }
-            return trimmedText
-        }
-
-        // Some OpenAI-compatible servers silently ignore unrecognized fields.
-        if isModelCheck && usesTransientContext && result != trimmedText {
-            throw EnhancementError.unexpectedModelCheckOutput
-        }
-
-        return result
     }
 
-    private func decodeCompletion(
-        _ data: Data, response: URLResponse, operation: String, isModelCheck: Bool
+    private static func decodeCompletion(
+        _ data: Data, response: URLResponse, operation: String, isModelCheck: Bool,
+        usesClaudeAPI: Bool, usesTransientContext: Bool
     ) throws -> String? {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw EnhancementError.invalidResponse
         }
 
         if httpResponse.statusCode != 200 {
+            if usesTransientContext, [400, 422].contains(httpResponse.statusCode),
+               String(decoding: data, as: UTF8.self).localizedCaseInsensitiveContains("transient_context") {
+                throw EnhancementError.transientContextRejected
+            }
             if isModelCheck { throw EnhancementError.httpError(httpResponse.statusCode) }
             // Log raw error response
             if !isModelCheck, let rawError = String(data: data, encoding: .utf8) {
@@ -300,51 +507,126 @@ class EnhancementService {
             }
         }
 
+        if usesClaudeAPI {
+            let message = try JSONDecoder().decode(ClaudeMessageResponse.self, from: data)
+            if message.stopReason == "refusal" { throw EnhancementError.apiError("Claude declined the request.") }
+            return message.content.filter { $0.type == "text" }.compactMap(\.text).joined()
+        }
         let completion = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
         if !isModelCheck { logMLXMetrics(completion.mlxDSparkMetrics, operation: operation) }
         return completion.choices.first?.message.content
     }
 
-    private func readCompletionStream(
-        _ bytes: URLSession.AsyncBytes, operation: String, onPartialText: PartialTextHandler
+    private static func readCompletionStream(
+        _ bytes: URLSession.AsyncBytes, operation: String, isModelCheck: Bool,
+        usesTransientContext: Bool, usesClaudeAPI: Bool, deadline: FirstModelTextDeadline?,
+        onPartialText: PartialTextHandler?
     ) async throws -> String? {
         let decoder = JSONDecoder()
         var events = ServerSentEventBuffer()
         var text: String?
         var hasVisibleText = false
+        var holdPreview = usesTransientContext
         var reachedFinish = false
         for try await byte in bytes {
             guard let event = events.append(byte), !event.isEmpty else { continue }
             try Task.checkCancellation()
-            if event == "[DONE]" { return text }
+            if !usesClaudeAPI, event == "[DONE]" {
+                reachedFinish = true
+                break
+            }
 
-            let chunk = try decoder.decode(ChatCompletionChunk.self, from: Data(event.utf8))
-            if let error = chunk.error { throw EnhancementError.apiError(error.message) }
-            logMLXMetrics(chunk.mlxDSparkMetrics, operation: operation)
-            guard let choice = chunk.choices?.first(where: { ($0.index ?? 0) == 0 }) else { continue }
+            let fragment: String?
+            if usesClaudeAPI {
+                let chunk = try decoder.decode(ClaudeStreamEvent.self, from: Data(event.utf8))
+                if let error = chunk.error { throw EnhancementError.apiError(error.message) }
+                if chunk.delta?.stopReason == "refusal" { throw EnhancementError.apiError("Claude declined the request.") }
+                if chunk.type == "message_stop" {
+                    reachedFinish = true
+                    break
+                }
+                switch chunk.type {
+                case "content_block_start" where chunk.contentBlock?.type == "text":
+                    fragment = chunk.contentBlock?.text
+                case "content_block_delta" where chunk.delta?.type == "text_delta":
+                    fragment = chunk.delta?.text
+                default:
+                    continue
+                }
+            } else {
+                let chunk = try decoder.decode(ChatCompletionChunk.self, from: Data(event.utf8))
+                if let error = chunk.error {
+                    if usesTransientContext, error.message.localizedCaseInsensitiveContains("transient_context") {
+                        throw EnhancementError.transientContextRejected
+                    }
+                    throw EnhancementError.apiError(error.message)
+                }
+                if !isModelCheck { logMLXMetrics(chunk.mlxDSparkMetrics, operation: operation) }
+                guard let choice = chunk.choices?.first(where: { ($0.index ?? 0) == 0 }) else { continue }
+                fragment = choice.delta?.content
+                if choice.finishReason != nil { reachedFinish = true }
+            }
 
-            if let fragment = choice.delta?.content {
+            if let fragment {
                 if text == nil { text = "" }
                 text?.append(fragment)
                 hasVisibleText = hasVisibleText || fragment.contains { !$0.isWhitespace }
-                if hasVisibleText, !fragment.isEmpty, let text { await onPartialText(text) }
+                if hasVisibleText, !fragment.isEmpty, let text {
+                    if holdPreview { holdPreview = couldBeMissingTranscriptReply(text) }
+                    if !holdPreview {
+                        try deadline?.receivedText()
+                        await onPartialText?(text)
+                    }
+                }
             }
-            if choice.finishReason != nil { reachedFinish = true }
         }
 
         // A clean EOF after a finish reason is also used by compatible servers.
         guard reachedFinish else { throw EnhancementError.incompleteStream }
+        if holdPreview, hasVisibleText, let text, !isMissingTranscriptReply(text) {
+            try deadline?.receivedText()
+            await onPartialText?(text)
+        }
         return text
     }
 
-    var supportsLocalPrewarming: Bool {
-        let baseURL = settings.enhancementRequestBaseURL
-        guard let host = URL(string: baseURL)?.host?.lowercased() else { return false }
-        return ["localhost", "127.0.0.1", "::1", "0.0.0.0"].contains(host)
-            || host.hasSuffix(".localhost")
+    // Hold brief negotiation failures out of the UI while allowing normal tokens through.
+    private static func couldBeMissingTranscriptReply(_ response: String) -> Bool {
+        var head = response.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if head.hasPrefix("\"") { head.removeFirst() }
+        return head.count <= 160 && [
+            missingTranscriptMarker.lowercased(), "please provide the transcript", "please provide your transcript",
+            "please provide transcript", "i am ready. please provide", "i'm ready. please provide",
+            "i am ready! please provide", "i'm ready! please provide", "i am ready please provide",
+            "i'm ready please provide", "```", "{"
+        ].contains { $0.hasPrefix(head) || head.hasPrefix($0) }
     }
 
-    private func logMLXMetrics(_ metrics: MLXDSparkMetrics?, operation: String) {
+    private static func isMissingTranscriptReply(_ response: String) -> Bool {
+        guard couldBeMissingTranscriptReply(response) else { return false }
+        var text = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```"), text.hasSuffix("```"), let lineBreak = text.firstIndex(of: "\n") {
+            text = text[text.index(after: lineBreak)...].dropLast(3).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: String],
+           object.count == 1, let transcript = object["transcript"] {
+            text = transcript
+        }
+        text = text.trimmingCharacters(in: CharacterSet(charactersIn: "\".!").union(.whitespacesAndNewlines))
+        return text.caseInsensitiveCompare(missingTranscriptMarker) == .orderedSame
+            || text.range(of: #"^(?:i(?: am|'m) ready[.!]?\s+)?please provide (?:the |your )?transcript(?: json)?(?: to process)?$"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    var canPrepareForRecording: Bool {
+        settings.enhancementProvider == .custom || usesLoopbackEndpoint
+    }
+
+    var usesLoopbackEndpoint: Bool {
+        ModelConnection.isLoopback(URL(string: settings.enhancementRequestBaseURL))
+    }
+
+    private static func logMLXMetrics(_ metrics: MLXDSparkMetrics?, operation: String) {
         guard let metrics else { return }
         let swapBytes = metrics.swapDeltaBytes ?? 0
         debugLog(
@@ -432,7 +714,7 @@ class EnhancementService {
 
         dictation: Clean up the transcript in its original language. Apply the correction preferences and the rules for task.scene below.
 
-        translation: Translate into natural, accurate task.targetLanguage. If task.enhance is true, apply the correction preferences in the same pass, ignoring their source-language and no-translation restrictions. If task.enhance is false, translate the source as given with no speech cleanup. Apply the shared vocabulary and spoken-letter spelling rules in either case. When the source is already in the target language, preserve it except for those shared rules and, if task.enhance is true, clear recognition errors. Preserve meaning, tone, names, dates, numbers, identifiers, code, URLs, paths, and commands. Follow the specified target language and writing system, including the requested Chinese script, even if the correction preferences conflict. Keep readable plain-text paragraphs and enumerations.
+        translation: Translate into natural, accurate task.targetLanguage. If task.enhance is true, apply the correction preferences in the same pass, ignoring their source-language and no-translation restrictions. If task.enhance is false, translate the source as given with no speech cleanup. Apply the shared vocabulary and spoken-letter spelling rules in either case. When the source is already in the target language, preserve it except for those shared rules and, if task.enhance is true, the applicable correction preferences. Preserve the intended meaning, tone, names, dates, numbers, identifiers, code, URLs, paths, and commands. Follow the specified target language and writing system, including the requested Chinese script, even if the correction preferences conflict. Keep readable plain-text paragraphs and enumerations.
 
         vocabularyAlignment: Apply only these rules:
         \(vocabularyAlignmentPrompt)
@@ -513,7 +795,7 @@ class EnhancementService {
 
         TRANSLATION REQUIREMENTS:
         - Detect the source language automatically and translate it to \(target).
-        - If the input is already in \(target), keep it in \(target) and only fix obvious speech-recognition errors.
+        - If the input is already in \(target), keep it in \(target) and apply the correction preferences without translating it.
         - Follow the standard grammar, punctuation, and writing conventions of \(target). For Chinese, use exactly the requested Simplified or Traditional script.
         - Preserve the original meaning, tone, level of formality, names, numbers, dates, technical terms, product names, code, commands, URLs, file paths, and API identifiers.
         - Resolve obvious speech-recognition mistakes from context, but do not invent missing information.
@@ -521,6 +803,197 @@ class EnhancementService {
         - The final output MUST be entirely in \(target) except for proper nouns, code, identifiers, or terms that should remain unchanged.
         - Return ONLY the final cleaned and translated text, with no labels, quotation marks, or decorative Markdown. Preserve the readable plain-text paragraphs and numbered list lines described above.
         """
+    }
+}
+
+/// A wall-clock limit on initial output, independent of HTTP idle timeouts.
+/// The progress and timer tasks may run on different executors.
+private final class FirstModelTextDeadline: @unchecked Sendable {
+    private let clock = ContinuousClock()
+    private let expiresAt: ContinuousClock.Instant
+    private let lock = NSLock()
+    private var hasText = false
+
+    private init(timeout: Duration) {
+        expiresAt = clock.now + timeout
+    }
+
+    func receivedText() throws {
+        try lock.withLock {
+            guard !hasText else { return }
+            guard clock.now < expiresAt else { throw EnhancementError.firstTextTimeout }
+            hasText = true
+        }
+    }
+
+    private func waitForTimeout() async throws {
+        try await clock.sleep(until: expiresAt)
+        try lock.withLock {
+            if !hasText { throw EnhancementError.firstTextTimeout }
+        }
+    }
+
+    static func run<Value: Sendable>(
+        timeout: Duration, operation: @escaping @Sendable (FirstModelTextDeadline) async throws -> Value
+    ) async throws -> Value {
+        let deadline = FirstModelTextDeadline(timeout: timeout)
+        return try await withThrowingTaskGroup(of: Value?.self) { group in
+            group.addTask { .some(try await operation(deadline)) }
+            group.addTask {
+                try await deadline.waitForTimeout()
+                return nil
+            }
+            defer { group.cancelAll() }
+            while let result = try await group.next() {
+                if let result { return result }
+            }
+            throw CancellationError()
+        }
+    }
+}
+
+private struct ModelConnection: Equatable, Sendable {
+    let url: URL
+    let model: String
+    let apiKey: String
+    let provider: EnhancementProvider
+    let claudeWorkspaceID: String
+    let canProbe: Bool
+
+    var usesClaudeAPI: Bool { provider == .claude }
+
+    var systemRole: String { model.hasPrefix("gpt-5") ? "developer" : "system" }
+
+    var temperature: Double? {
+        // GPT-6's default reasoning mode rejects custom temperature, including provider-qualified IDs.
+        let name = model.split(separator: "/").last?.lowercased() ?? ""
+        return name.hasPrefix("gpt-6") || model.contains("mini") || model.contains("nano") ? nil : 0.1
+    }
+
+    var isLoopback: Bool { Self.isLoopback(url) }
+
+    var canPrewarm: Bool { isLoopback || prewarmsOverNetwork }
+
+    var healthBaseURL: URL {
+        var base = url.deletingLastPathComponent()
+        if !usesClaudeAPI { base.deleteLastPathComponent() }
+        if base.lastPathComponent == "v1" { base.deleteLastPathComponent() }
+        return base
+    }
+
+    var prewarmsOverNetwork: Bool {
+        guard canProbe, !isLoopback, let host = url.host?.lowercased() else { return false }
+        if host.hasSuffix(".ts.net") || host.hasSuffix(".local") { return true }
+        if host.contains(":") {
+            let address = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            return address.hasPrefix("fc") || address.hasPrefix("fd")
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        let octets = parts.compactMap { UInt8($0) }
+        guard parts.count == 4, octets.count == 4 else { return false }
+        switch (octets[0], octets[1]) {
+        case (10, _), (172, 16...31), (192, 168), (100, 64...127), (169, 254): return true
+        default: return false
+        }
+    }
+
+    func matchesDestination(of other: Self?) -> Bool {
+        guard let other else { return false }
+        return url == other.url && model == other.model && apiKey == other.apiKey
+            && claudeWorkspaceID == other.claudeWorkspaceID
+    }
+
+    static func isLoopback(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return false }
+        return ["localhost", "127.0.0.1", "::1", "0.0.0.0"].contains(host)
+            || host.hasSuffix(".localhost")
+    }
+}
+
+private actor PrimaryModelHealth {
+    private enum State {
+        case ready, unavailable, unknown
+    }
+
+    private let clock = ContinuousClock()
+    private var lastCheck: (connection: ModelConnection, state: State, expiresAt: ContinuousClock.Instant)?
+
+    func isUnavailable(_ connection: ModelConnection) -> Bool {
+        guard let lastCheck, lastCheck.connection == connection, lastCheck.expiresAt > clock.now else { return false }
+        return lastCheck.state == .unavailable
+    }
+
+    func refresh(_ connection: ModelConnection) async {
+        let base = connection.healthBaseURL
+        let readiness = await Self.check(base.appendingPathComponent("ready"))
+        let state = readiness == .unknown && !Task.isCancelled
+            ? await Self.check(base.appendingPathComponent("health"))
+            : readiness
+        guard !Task.isCancelled else { return }
+        lastCheck = (connection, state, clock.now + .seconds(8))
+    }
+
+    private static func check(_ url: URL) async -> State {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        request.httpShouldHandleCookies = false
+        let healthRequest = request
+        do {
+            return try await FirstModelTextDeadline.run(timeout: .seconds(2)) { _ in
+                let (bytes, response) = try await URLSession.shared.bytes(for: healthRequest)
+                defer { bytes.task.cancel() }
+                guard let status = (response as? HTTPURLResponse)?.statusCode else { return .unknown }
+                switch status {
+                case 200..<300: return .ready
+                case 502, 503, 504: return .unavailable
+                default: return .unknown
+                }
+            }
+        } catch EnhancementError.firstTextTimeout {
+            return .unavailable
+        } catch let error as URLError {
+            switch error.code {
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .timedOut,
+                 .networkConnectionLost, .notConnectedToInternet:
+                return .unavailable
+            default:
+                return .unknown
+            }
+        } catch {
+            return .unknown
+        }
+    }
+}
+
+private actor TransientContextCapabilities {
+    private struct Entry {
+        let id = UUID()
+        let connection: ModelConnection
+        let probe: Task<Bool, Never>
+        var expiresAt: ContinuousClock.Instant?
+    }
+
+    private let clock = ContinuousClock()
+    private var active: Entry?
+
+    func supportsTransientContext(for connection: ModelConnection, refresh: Bool) async -> Bool {
+        let entry: Entry
+        if let current = active, current.connection == connection,
+           current.expiresAt.map({ !refresh && $0 > clock.now }) ?? true {
+            entry = current
+        } else {
+            let probe = Task { await EnhancementService.probeTransientContext(on: connection) }
+            entry = Entry(connection: connection, probe: probe)
+            active = entry
+        }
+        let supported = await entry.probe.value
+        if active?.id == entry.id, active?.expiresAt == nil {
+            active?.expiresAt = clock.now + .seconds(60)
+        }
+        return supported
+    }
+
+    func invalidate(_ connection: ModelConnection) {
+        if active?.connection == connection { active = nil }
     }
 }
 
@@ -543,6 +1016,66 @@ struct ChatCompletionRequest: Codable {
 struct ChatMessage: Codable {
     let role: String
     let content: String
+}
+
+private struct ClaudeMessagesRequest: Encodable {
+    let model: String
+    let system: String
+    let messages: [ChatMessage]
+    let maxTokens: Int
+    let stream: Bool?
+
+    init(_ completion: ChatCompletionRequest) {
+        model = completion.model
+        system = completion.messages.filter { $0.role == "system" || $0.role == "developer" }
+            .map(\.content).joined(separator: "\n")
+        messages = completion.messages.filter { $0.role == "user" || $0.role == "assistant" }
+        maxTokens = completion.maxCompletionTokens
+        stream = completion.stream
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case model, system, messages, stream
+        case maxTokens = "max_tokens"
+    }
+}
+
+private struct ClaudeMessageResponse: Decodable {
+    let content: [Content]
+    let stopReason: String?
+
+    struct Content: Decodable {
+        let type: String
+        let text: String?
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case content
+        case stopReason = "stop_reason"
+    }
+}
+
+private struct ClaudeStreamEvent: Decodable {
+    let type: String
+    let contentBlock: ClaudeMessageResponse.Content?
+    let delta: Delta?
+    let error: ChatCompletionChunk.Failure?
+
+    struct Delta: Decodable {
+        let type: String?
+        let text: String?
+        let stopReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type, text
+            case stopReason = "stop_reason"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case type, delta, error
+        case contentBlock = "content_block"
+    }
 }
 
 private struct TranscriptInput: Encodable {
@@ -684,23 +1217,28 @@ private struct ModelDescriptor: Decodable {
 // MARK: - Errors
 enum EnhancementError: LocalizedError {
     case noAPIKey
+    case noModel
     case invalidBaseURL
     case invalidResponse
     case httpError(Int)
     case apiError(String)
     case noContent
     case incompleteStream
-    case unexpectedModelCheckOutput
+    case transientContextRejected
+    case firstTextTimeout
+    case primaryModelUnavailable
     case networkTimeout
 
     var errorDescription: String? {
         switch self {
         case .noAPIKey:
-            return "OpenAI API key not configured"
+            return "The model provider's API key is missing."
+        case .noModel:
+            return "The model ID is missing."
         case .invalidBaseURL:
             return "Invalid API endpoint URL"
         case .invalidResponse:
-            return "Invalid response from GPT API"
+            return "Invalid response from the model provider."
         case .httpError(let code):
             return "HTTP error: \(code)"
         case .apiError(let message):
@@ -709,10 +1247,14 @@ enum EnhancementError: LocalizedError {
             return "No content in API response"
         case .incompleteStream:
             return "The model response stream ended before completion."
-        case .unexpectedModelCheckOutput:
-            return "The model did not return the test transcript. Check transient_context support."
+        case .transientContextRejected:
+            return "The model did not accept the transcript in transient_context."
+        case .firstTextTimeout:
+            return "The language model did not start returning text in time."
+        case .primaryModelUnavailable:
+            return "The primary model failed its recent health check."
         case .networkTimeout:
-            return "Enhancement timed out. Text used without enhancement."
+            return "The language model request timed out."
         }
     }
 }

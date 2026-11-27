@@ -24,6 +24,10 @@ enum MLXAudioRunner {
     private static var prewarmGeneration = 0
     private static var activeTranscriptionCount = 0
 
+    static func prewarmPreview(modelID: String) async throws {
+        _ = try await qwenModel(for: modelID)
+    }
+
     static func beginRecordingPrewarm(modelID: String, recordingID: UUID) {
         guard modelID.contains("Qwen3-ASR") else { return }
 

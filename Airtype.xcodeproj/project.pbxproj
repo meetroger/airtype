@@ -41,6 +41,7 @@
 		A1001D00000000000000001D /* LocalASRAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2001D00000000000000001D /* LocalASRAdapter.swift */; };
 		A1001E00000000000000001E /* QwenASRAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2001E00000000000000001E /* QwenASRAdapter.swift */; };
 		A10020000000000000000020 /* MLXAudioRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20020000000000000000020 /* MLXAudioRunner.swift */; };
+        A10023000000000000000023 /* LocalDraftWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20023000000000000000023 /* LocalDraftWorker.swift */; };
 		A10021000000000000000021 /* SystemAudioMuter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20021000000000000000021 /* SystemAudioMuter.swift */; };
 		A10022000000000000000022 /* AudioInputDeviceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20022000000000000000022 /* AudioInputDeviceManager.swift */; };
 		B10000000000000000000001 = {isa = PBXBuildFile; fileRef = B20000000000000000000001; };
@@ -81,6 +82,7 @@
 		A2001D00000000000000001D /* LocalASRAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalASRAdapter.swift; sourceTree = "<group>"; };
 		A2001E00000000000000001E /* QwenASRAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QwenASRAdapter.swift; sourceTree = "<group>"; };
 		A20020000000000000000020 /* MLXAudioRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MLXAudioRunner.swift; sourceTree = "<group>"; };
+        A20023000000000000000023 /* LocalDraftWorker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDraftWorker.swift; sourceTree = "<group>"; };
 		A20021000000000000000021 /* SystemAudioMuter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAudioMuter.swift; sourceTree = "<group>"; };
 		A20022000000000000000022 /* AudioInputDeviceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioInputDeviceManager.swift; sourceTree = "<group>"; };
 		A20012000000000000000012 /* WhisperService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhisperService.swift; sourceTree = "<group>"; };
@@ -188,6 +190,7 @@
 				A2001D00000000000000001D /* LocalASRAdapter.swift */,
 				A2001E00000000000000001E /* QwenASRAdapter.swift */,
 				A20020000000000000000020 /* MLXAudioRunner.swift */,
+                A20023000000000000000023 /* LocalDraftWorker.swift */,
 				A20021000000000000000021 /* SystemAudioMuter.swift */,
 				A20022000000000000000022 /* AudioInputDeviceManager.swift */,
 				A20012000000000000000012 /* WhisperService.swift */,
@@ -328,6 +331,7 @@
 				A1001D00000000000000001D /* LocalASRAdapter.swift in Sources */,
 				A1001E00000000000000001E /* QwenASRAdapter.swift in Sources */,
 				A10020000000000000000020 /* MLXAudioRunner.swift in Sources */,
+                A10023000000000000000023 /* LocalDraftWorker.swift in Sources */,
 				A10021000000000000000021 /* SystemAudioMuter.swift in Sources */,
 				A10022000000000000000022 /* AudioInputDeviceManager.swift in Sources */,
 				A10012000000000000000012 /* WhisperService.swift in Sources */,

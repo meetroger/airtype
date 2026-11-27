@@ -124,6 +124,8 @@ struct FloatingView: View {
                     Text(statusSubtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(secondaryLabelColor)
+                        .lineLimit(appState.activeFallbackModel == nil ? nil : 1)
+                        .minimumScaleFactor(appState.activeFallbackModel == nil ? 1 : 0.85)
                 }
             }
 
@@ -205,6 +207,7 @@ struct FloatingView: View {
                     Text(statusSubtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(secondaryLabelColor)
+                        .lineLimit(appState.activeFallbackModel == nil ? nil : 1)
                 }
             }
 
@@ -425,8 +428,8 @@ struct FloatingView: View {
             Text(appState.canInsertReview ? "Enter to insert · Shift+Enter for a new line" : "Your text is also saved in History.")
                 .font(.system(size: 11))
                 .foregroundStyle(secondaryLabelColor)
-            if let error = appState.lastError {
-                Text(error)
+            if let feedback = appState.lastError ?? appState.lastNotice {
+                Text(feedback)
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -548,6 +551,7 @@ struct FloatingView: View {
         if appState.isRecording {
             return "Recording"
         } else if appState.isProcessing {
+            if appState.activeFallbackModel != nil { return "Using fallback..." }
             return appState.processingStage.isEmpty ? "Processing..." : appState.processingStage
         } else if appState.isReviewing {
             return "Review & insert"
@@ -564,6 +568,7 @@ struct FloatingView: View {
         if appState.isRecording {
             return "" // Handled by RecordingTimer view
         } else if appState.isProcessing {
+            if let fallback = appState.activeFallbackModel { return fallback.label }
             return "\(Int(appState.processingProgress * 100))%"
         } else if appState.lastError != nil || appState.lastNotice != nil {
             return "Tap to see details"

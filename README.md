@@ -38,11 +38,11 @@ No BlackHole driver or separate PassportMic receiver app is needed.
 
 1. Quit the standalone PassportMic receiver so Airtype owns the audio subscription.
 2. Pair the device as a Bluetooth keyboard in macOS, as required by its firmware.
-3. Open Airtype's menu bar **Microphone** menu and allow Bluetooth access.
-   Traditional microphones appear first, followed by a separator and all discovered
-   **BLE Microphones** in the same menu. Select a device directly; the current
+3. Open Airtype's menu bar **Microphone** menu, choose **Search** under
+   **BLE Microphones**, and allow Bluetooth access if prompted. Select a device
+   from the results under the traditional microphones. The current
    input has a checkmark. The name and short device ID distinguish same-name
-   microphones. **Search again** refreshes discovery, including devices already
+   microphones. **Search Again** refreshes discovery, including devices already
    connected to macOS as keyboards. Discovery remains available while a traditional
    microphone is selected, without subscribing to BLE audio.
    Your BLE choice is remembered across restarts and stays selected while offline;

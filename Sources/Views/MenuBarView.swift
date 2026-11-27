@@ -238,7 +238,6 @@ struct MenuBarView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             audioInputDeviceManager.refreshDevices()
-            appState.refreshBLEMicrophones()
         }
     }
 
@@ -341,12 +340,12 @@ struct MenuBarView: View {
 
                 Divider()
                 Text("BLE Microphones")
-                Button("Search again") { appState.refreshBLEMicrophones() }
-                if audioInputDeviceManager.usesBLE {
-                    Text(appState.bleMicrophoneStatus)
+                Button(appState.hasSearchedForBLEMicrophones ? "Search Again" : "Search") {
+                    appState.searchForBLEMicrophones()
                 }
-                if appState.bleMicrophoneSources.isEmpty {
-                    Text("Searching for BLE microphones…")
+                if audioInputDeviceManager.usesBLE ||
+                    (appState.hasSearchedForBLEMicrophones && appState.bleMicrophoneSources.isEmpty) {
+                    Text(appState.bleMicrophoneStatus)
                 }
                 ForEach(appState.bleMicrophoneSources) { source in
                     Button {

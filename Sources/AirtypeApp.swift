@@ -7,6 +7,7 @@ private let logFile = FileManager.default.temporaryDirectory.appendingPathCompon
 private let logQueue = DispatchQueue(label: "com.airtype.debuglog")
 
 func debugLog(_ message: String) {
+    guard !LocalDraftWorker.isWorkerProcess else { return }
     let timestamp = ISO8601DateFormatter().string(from: Date())
     let line = "[\(timestamp)] \(message)\n"
     fputs(line, stderr)
@@ -135,6 +136,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appState?.stopBackgroundTasks()
         EditLearningTracker.shared.settle()
         EditLearningNoticeController.shared.hide()
         statusBarController = nil
@@ -143,6 +145,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+enum AirtypeEntryPoint {
+    @MainActor static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if LocalDraftWorker.isWorkerProcess {
+            Task.detached { await LocalDraftWorker.run(arguments: Array(arguments.dropFirst())) }
+            dispatchMain()
+        }
+        AirtypeApp.main()
+    }
+}
+
 struct AirtypeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
@@ -449,6 +462,7 @@ class AppState: ObservableObject {
     @Published var transcriptionChunkInfo = ""       // e.g., "Chunk 2/5"
     @Published var partialTranscription = ""         // Accumulated text during chunked transcription
     @Published private(set) var partialModelText = ""
+    @Published private(set) var activeFallbackModel: EnhancementService.FallbackModel?
     @Published var lastError: String?
     @Published var lastNotice: String?
     @Published var recordingStartTime: Date?
@@ -471,6 +485,7 @@ class AppState: ObservableObject {
     private var deliverySession = UUID()
     private var cursorContextTask: Task<String, Never>?
     private var localDraftTask: Task<Void, Never>?
+    private var localDraftWorker: LocalDraftWorker?
     private var localDraftSession = UUID()
     private var dictationTarget: DictationTarget?
     private var targetCaptureError: String?
@@ -501,6 +516,7 @@ class AppState: ObservableObject {
         operation: EnhancementService.ProcessingTask,
         task: Task<Void, Never>
     )?
+    private var primaryLLMHealthTask: Task<Void, Never>?
     private var isStartingPushToTalk = false
     private var isPreparingRecording = false
     var canChangeAudioSource: Bool { !isRecording && !isPreparingRecording }
@@ -523,7 +539,8 @@ class AppState: ObservableObject {
     }
 
     private var audioSourceObserver: AnyCancellable?
-    @Published var bleMicrophoneStatus = "BLE disconnected"
+    @Published private(set) var bleMicrophoneStatus = ""
+    @Published private(set) var hasSearchedForBLEMicrophones = false
     @Published private(set) var bleMicrophoneSources: [MicSource] = []
     @Published private(set) var selectedBLEMicrophoneID: UUID?
     @Published private(set) var connectedBLEMicrophoneID: UUID?
@@ -537,9 +554,10 @@ class AppState: ObservableObject {
         audioInputDeviceManager.selectDevice(uid: AudioInputDeviceManager.bleDeviceUID)
     }
 
-    func refreshBLEMicrophones() {
-        BLEMicReceiver.shared.start(receiving: audioInputDeviceManager.usesBLE)
-        BLEMicReceiver.shared.refreshSources()
+    func searchForBLEMicrophones() {
+        guard canChangeAudioSource else { return }
+        hasSearchedForBLEMicrophones = true
+        BLEMicReceiver.shared.searchForSources()
     }
 
     private var providerObserver: AnyCancellable?
@@ -561,8 +579,7 @@ class AppState: ObservableObject {
             if self.isRecording, let mode = self.recordingMode { self.requestStop(for: mode) }
         }
         audioSourceObserver = audioInputDeviceManager.$selectedDeviceUID.sink { uid in
-            if uid == AudioInputDeviceManager.bleDeviceUID { BLEMicReceiver.shared.start() }
-            else { BLEMicReceiver.shared.setReceivingEnabled(false) }
+            BLEMicReceiver.shared.setInputSelected(uid == AudioInputDeviceManager.bleDeviceUID)
         }
         focusActivationObserver = NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didActivateApplicationNotification)
@@ -592,6 +609,12 @@ class AppState: ObservableObject {
         providerObserver = settings.$transcriptionProvider.sink { [weak self] _ in
             Task { @MainActor in
                 self?.preconnectStreamingIfNeeded()
+            }
+        }
+        primaryLLMHealthTask = Task(priority: .utility) { [service = enhancementService] in
+            while !Task.isCancelled {
+                await service.refreshPrimaryHealth()
+                try? await Task.sleep(for: .seconds(5))
             }
         }
     }
@@ -818,13 +841,6 @@ class AppState: ObservableObject {
             lastError = settings.configurationError ?? "Please configure API keys in Settings"
             return
         }
-        if mode == .translateToTargetLanguage,
-           settings.enhancementProvider.requiresApiKey,
-           settings.currentEnhancementApiKey.isEmpty {
-            lastError = "\(settings.enhancementProvider.rawValue) API key required for Push-to-talk translation"
-            return
-        }
-
         // Set the intent before awaiting microphone permission so a key-up
         // event that arrives during startup still belongs to this recording.
         EditLearningTracker.shared.settle()
@@ -854,7 +870,7 @@ class AppState: ObservableObject {
             // must not prevent microphone capture; keep their output for review.
             guard session == deliverySession else { return }
             if settings.cursorContextEnabled,
-               (enhancementService.supportsLocalPrewarming || settings.allowCloudContext),
+               (enhancementService.usesLoopbackEndpoint || settings.allowCloudContext),
                let target = dictationTarget {
                 cursorContextTask = Task.detached(priority: .utility) {
                     guard !Task.isCancelled else { return "" }
@@ -997,7 +1013,7 @@ class AppState: ObservableObject {
     }
 
     private func prewarmLocalASRIfNeeded() {
-        guard settings.transcriptionProvider == .localMLX,
+        guard localDraftWorker == nil, settings.transcriptionProvider == .localMLX,
               settings.selectedLocalModelInstalled else { return }
         let recordingID = UUID()
         let modelID = settings.localMLXModel.repoID
@@ -1032,7 +1048,7 @@ class AppState: ObservableObject {
     }
 
     private func prewarmLocalLLMIfNeeded(for mode: RecordingMode) {
-        guard enhancementService.supportsLocalPrewarming,
+        guard enhancementService.canPrepareForRecording,
               let operation = localLLMPrewarmOperation(for: mode) else {
             cancelLocalLLMPrewarm()
             return
@@ -1040,37 +1056,20 @@ class AppState: ObservableObject {
         if localLLMPrewarmRequest?.operation == operation { return }
 
         cancelLocalLLMPrewarm()
-        debugLog("Starting local LLM prewarm for \(operation)")
+        debugLog("Preparing LLM request for \(operation)")
         let service = enhancementService
         let task = Task {
             do {
                 try await service.prewarm(for: operation)
                 try Task.checkCancellation()
-                debugLog("Local LLM prewarm completed for \(operation)")
+                debugLog("Prepared LLM request for \(operation)")
             } catch is CancellationError {
-                debugLog("Local LLM prewarm cancelled for \(operation)")
+                debugLog("LLM preparation cancelled for \(operation)")
             } catch {
-                // Prewarming is an optimization. The real request must still run so
-                // transient server startup or connectivity errors remain recoverable.
-                debugLog("Local LLM prewarm failed for \(operation): \(error.localizedDescription)")
+                debugLog("LLM preparation failed for \(operation): \(error.localizedDescription)")
             }
         }
         localLLMPrewarmRequest = (operation, task)
-    }
-
-    private func waitForLocalLLMPrewarm(for mode: RecordingMode) async {
-        guard let operation = localLLMPrewarmOperation(for: mode),
-              let request = localLLMPrewarmRequest else { return }
-        guard request.operation == operation else {
-            cancelLocalLLMPrewarm()
-            return
-        }
-
-        localLLMPrewarmRequest = nil
-        if !request.task.isCancelled {
-            debugLog("Waiting for local LLM prewarm to finish for \(operation)")
-        }
-        await request.task.value
     }
 
     private func cancelLocalLLMPrewarm() {
@@ -1166,14 +1165,13 @@ class AppState: ObservableObject {
             streamOutput("Done!\n")
 
             lastError = nil
-            lastNotice = nil
             isProcessing = false
             recordingMode = nil
             processingStage = ""
             processingProgress = 0.0
             partialTranscription = ""
 
-            hideFloatingWindowAfterFeedback()
+            hideFloatingWindowAfterFeedback(showNotice: lastNotice != nil)
         } catch is CancellationError {
             debugLog("Streaming processing cancelled")
             return
@@ -1212,7 +1210,10 @@ class AppState: ObservableObject {
         // Keep other audio muted through transcription/enhancement, and always
         // restore the exact prior output state on every completion path.
         defer {
-            if session == deliverySession, !partialModelText.isEmpty { partialModelText = "" }
+            if session == deliverySession {
+                if !partialModelText.isEmpty { partialModelText = "" }
+                if activeFallbackModel != nil { activeFallbackModel = nil }
+            }
             cursorContextTask?.cancel()
             cursorContextTask = nil
             cancelLocalLLMPrewarm()
@@ -1377,7 +1378,6 @@ class AppState: ObservableObject {
             processingProgress = 1.0
 
             lastError = nil
-            lastNotice = nil
 
             // Cleanup
             isProcessing = false
@@ -1388,7 +1388,7 @@ class AppState: ObservableObject {
             transcriptionChunkInfo = ""
 
             // Hide floating window after successful insert (with delay for feedback)
-            hideFloatingWindowAfterFeedback()
+            hideFloatingWindowAfterFeedback(showNotice: lastNotice != nil)
         } catch is CancellationError {
             debugLog("Processing cancelled")
             return
@@ -1415,21 +1415,35 @@ class AppState: ObservableObject {
         debugLog("Processing complete")
     }
 
+    fileprivate func stopBackgroundTasks() {
+        primaryLLMHealthTask?.cancel()
+        cancelLocalLLMPrewarm()
+        stopLocalDrafts()
+    }
+
     private func stopLocalDrafts() {
         localDraftSession = UUID()
         localDraftTask?.cancel()
         localDraftTask = nil
+        localDraftWorker?.stop()
+        localDraftWorker = nil
     }
 
     private func startLocalDraftsIfNeeded() {
         stopLocalDrafts()
-        guard settings.localDraftsEnabled, settings.transcriptionProvider == .localMLX else { return }
+        guard settings.localDraftsEnabled, settings.transcriptionProvider == .localMLX,
+              settings.selectedLocalModelInstalled else { return }
         let session = localDraftSession
-        let model = settings.localMLXModel
-        let language = settings.localMLXLanguage
-        let compute = settings.localMLXComputeMode
-        let installed = Set(settings.localMLXInstalledModels)
+        let worker: LocalDraftWorker
+        do {
+            worker = try LocalDraftWorker(model: settings.localMLXModel, language: settings.localMLXLanguage)
+            localDraftWorker = worker
+        } catch {
+            debugLog("Could not start live transcription preview: \(error.localizedDescription)")
+            return
+        }
         localDraftTask = Task { [weak self] in
+            defer { worker.stop() }
             guard let self else { return }
             let clock = ContinuousClock()
             let interval = Duration.milliseconds(1250)
@@ -1446,15 +1460,15 @@ class AppState: ObservableObject {
                     lastAudioEnd = snapshot.endByteOffset
                     defer { try? FileManager.default.removeItem(at: snapshot.url) }
                     try Task.checkCancellation()
-                    let text = try await self.mlxTranscriptionService.transcribe(audioURL: snapshot.url,
-                        model: model, language: language, computeMode: compute, installedModelIDs: installed)
+                    let text = try await worker.transcribe(audioURL: snapshot.url)
                     try Task.checkCancellation()
                     guard self.isRecording, self.localDraftSession == session else { return }
-                    if self.partialTranscription != text { self.partialTranscription = text }
+                    if let text, self.partialTranscription != text { self.partialTranscription = text }
                 } catch is CancellationError { return }
-                catch LocalMLXTranscriptionError.emptyRecording { continue }
                 catch {
-                    // Drafts are optional; the full final transcription remains authoritative.
+                    guard !Task.isCancelled, self.localDraftSession == session else { return }
+                    self.partialTranscription = ""
+                    debugLog("Live transcription preview stopped: \(error.localizedDescription)")
                     return
                 }
             }
@@ -1619,10 +1633,10 @@ class AppState: ObservableObject {
         floatingWindowManager.hide()
     }
 
-    private func hideFloatingWindowAfterFeedback() {
+    private func hideFloatingWindowAfterFeedback(showNotice: Bool = false) {
         let session = deliverySession
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(for: showNotice ? .seconds(3) : .milliseconds(500))
             guard let self, self.deliverySession == session,
                   !self.isRecording, !self.isProcessing, !self.isReviewing else { return }
             self.floatingWindowManager.hide()
@@ -1642,7 +1656,7 @@ class AppState: ObservableObject {
         let context = await cursorContextTask?.value ?? ""
         guard session == deliverySession else { throw CancellationError() }
         cursorContextTask = nil
-        await waitForLocalLLMPrewarm(for: mode)
+        cancelLocalLLMPrewarm()
         try Task.checkCancellation()
         guard session == deliverySession else { throw CancellationError() }
 
@@ -1650,6 +1664,44 @@ class AppState: ObservableObject {
             guard let self, self.deliverySession == session, !Task.isCancelled else { return }
             self.partialModelText = text
         }
+        let showFallback: EnhancementService.FallbackHandler = { [weak self] model in
+            guard let self, self.deliverySession == session, !Task.isCancelled else { return }
+            self.activeFallbackModel = model
+        }
+        do {
+            let finalText = try await processWithLLM(
+                transcription, mode: mode, context: context,
+                onFallback: showFallback, onPartialText: showPartialText
+            )
+            try Task.checkCancellation()
+            guard session == deliverySession else { throw CancellationError() }
+            if let activeFallbackModel {
+                lastNotice = "Used fallback · \(activeFallbackModel.label)"
+            }
+            return finalText
+        } catch {
+            try Task.checkCancellation()
+            guard session == deliverySession, !(error is CancellationError) else { throw CancellationError() }
+            partialModelText = ""
+            activeFallbackModel = nil
+            processingStage = "Using original transcript..."
+            sessionIsTranslation = false
+            lastNotice = mode == .translateToTargetLanguage
+                ? "Translation unavailable. Using the original transcript."
+                : "AI processing unavailable. Using the original transcript."
+            debugLog("LLM processing failed; delivering the transcript.")
+            streamOutput("\n--- Original transcript ---")
+            streamOutput(transcription)
+            processingProgress = 0.9
+            return transcription
+        }
+    }
+
+    private func processWithLLM(
+        _ transcription: String, mode: RecordingMode, context: String,
+        onFallback: @escaping EnhancementService.FallbackHandler,
+        onPartialText: @escaping EnhancementService.PartialTextHandler
+    ) async throws -> String {
         if mode == .translateToTargetLanguage {
             let targetLanguage = settings.translationTargetLanguage
             let usesEnhancement = settings.enhancementEnabled
@@ -1659,7 +1711,8 @@ class AppState: ObservableObject {
             processingProgress = 0.75
             streamOutput("\n--- \(operation) to \(targetLanguage.rawValue)... ---")
             let finalText = try await enhancementService.translate(
-                text: transcription, to: targetLanguage, context: context, onPartialText: showPartialText
+                text: transcription, to: targetLanguage, context: context,
+                onFallback: onFallback, onPartialText: onPartialText
             )
             debugLog("\(targetLanguage.rawValue) result: \(finalText)")
             streamOutput("\n--- \(targetLanguage.rawValue) result ---")
@@ -1675,7 +1728,8 @@ class AppState: ObservableObject {
             processingProgress = 0.75
             streamOutput("\n--- Enhancing text... ---")
             finalText = try await enhancementService.enhance(
-                text: finalText, scene: activeScene, context: context, onPartialText: showPartialText
+                text: finalText, scene: activeScene, context: context,
+                onFallback: onFallback, onPartialText: onPartialText
             )
             debugLog("Enhanced result: \(finalText)")
             streamOutput("\n--- Enhanced text ---")
@@ -1686,7 +1740,7 @@ class AppState: ObservableObject {
             processingProgress = 0.75
             streamOutput("\n--- Aligning terminology... ---")
             finalText = try await enhancementService.alignVocabulary(
-                text: finalText, context: context, onPartialText: showPartialText
+                text: finalText, context: context, onFallback: onFallback, onPartialText: onPartialText
             )
             debugLog("Vocabulary-aligned result: \(finalText)")
             streamOutput("\n--- Vocabulary-aligned text ---")
@@ -1770,6 +1824,7 @@ class AppState: ObservableObject {
         processingProgress = 0.0
         partialTranscription = ""
         partialModelText = ""
+        activeFallbackModel = nil
         lastError = nil
         lastNotice = "Processing cancelled"
         systemAudioMuter.restore()

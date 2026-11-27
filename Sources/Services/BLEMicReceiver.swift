@@ -90,7 +90,8 @@ final class BLEMicReceiver: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         if let old = peripheral { retire(old) }
         else if retiring == nil { reset(); connectSelected() }
     }
-    func refreshSources() {
+    func searchForSources() {
+        start(requestingPermission: true)
         guard !stopped, central?.state == .poweredOn else { return }
         central.stopScan(); lastScanRestart = 0; scan()
     }
@@ -139,7 +140,12 @@ final class BLEMicReceiver: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     }
     // Keep discovery available while a traditional microphone is selected,
     // without subscribing to audio from any BLE device.
-    func setReceivingEnabled(_ enabled: Bool) {
+    func setInputSelected(_ selected: Bool) {
+        setReceivingEnabled(selected)
+        if selected { start() }
+    }
+
+    private func setReceivingEnabled(_ enabled: Bool) {
         guard receivingEnabled != enabled else { return }
         receivingEnabled = enabled
         if enabled {
@@ -148,9 +154,15 @@ final class BLEMicReceiver: NSObject, CBCentralManagerDelegate, CBPeripheralDele
             retire(old)
         }
     }
-    func start(receiving: Bool = true) {
-        setReceivingEnabled(receiving)
+    private func start(requestingPermission: Bool = false) {
         guard central == nil else { return }
+        let authorization = CBManager.authorization
+        guard authorization == .allowedAlways || (requestingPermission && authorization == .notDetermined) else {
+            reportBluetoothAccess(authorization)
+            return
+        }
+
+        report(authorization == .notDetermined ? "Waiting for Bluetooth permission…" : "Preparing Bluetooth…")
         stopped = false
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: true])
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
@@ -180,6 +192,20 @@ final class BLEMicReceiver: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     private func report(_ message: String) {
         NSLog("Airtype BLE: %@", message)
         onStatus?(message)
+    }
+    private func reportBluetoothAccess(_ authorization: CBManagerAuthorization) {
+        switch authorization {
+        case .notDetermined:
+            report(central == nil ? "Select Search to allow Bluetooth access." : "Waiting for Bluetooth permission…")
+        case .denied:
+            report("Allow Airtype in System Settings → Privacy & Security → Bluetooth.")
+        case .restricted:
+            report("Bluetooth access is restricted on this Mac.")
+        case .allowedAlways:
+            report("Bluetooth access is unavailable.")
+        @unknown default:
+            report("Bluetooth access is unavailable.")
+        }
     }
     private func connect(_ p: CBPeripheral) {
         guard !stopped, peripheral == nil else { return }
@@ -213,11 +239,13 @@ final class BLEMicReceiver: NSObject, CBCentralManagerDelegate, CBPeripheralDele
             catalog.updateSystemConnections([]); reset(); publishSources(force: true)
         }
         switch central.state {
-        case .poweredOn: scan()
-        case .unauthorized: reset(); report("请在系统设置中允许蓝牙访问")
-        case .poweredOff: reset(); report("蓝牙已关闭")
-        case .unsupported: reset(); report("此 Mac 不支持 BLE")
-        default: reset(); report("蓝牙正在准备…")
+        case .poweredOn:
+            report("Searching for BLE microphones…")
+            scan()
+        case .unauthorized: reportBluetoothAccess(CBManager.authorization)
+        case .poweredOff: report("Bluetooth is turned off.")
+        case .unsupported: report("This Mac does not support BLE.")
+        default: report("Preparing Bluetooth…")
         }
     }
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
@@ -333,7 +361,7 @@ final class BLEMicReceiver: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         guard !stopped else { return }
         stop()
         report(reason)
-        start(receiving: receivingEnabled)
+        start()
     }
     private func tick() {
         guard !stopped else { return }
