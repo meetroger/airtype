@@ -85,9 +85,10 @@ struct EditLearningNativeChecks {
                     }
                     try await runCase("please ask jason about the release", expected: .init(from: "jason", to: "Jayson"))
                     try await runCase("我想看看阿里昂项目的设置", expected: .init(from: "阿里昂", to: "Arion"))
+                    try await runCase("please ask jason about the release", expected: .init(from: "jason", to: "Jayson"), approvedByModel: false)
                     try await runCase("please ask jason about the release", expected: .init(from: "jason", to: "Jayson"), enabled: false)
                     try await runWindowFallbackCase()
-                    print("Native edit learning checks passed (paste → AX observation → focus settlement → persisted learning → undo)")
+                    print("Native edit learning checks passed (paste → AX observation → model gate → confirmation → persistence → undo)")
                     exit(0)
                 } catch {
                     fputs("Native edit learning check failed: \(error)\n", stderr)
@@ -99,7 +100,9 @@ struct EditLearningNativeChecks {
     }
 
     @MainActor
-    private static func runCase(_ inserted: String, expected: LearnedWordPair, enabled: Bool = true) async throws {
+    private static func runCase(
+        _ inserted: String, expected: LearnedWordPair, approvedByModel: Bool = true, enabled: Bool = true
+    ) async throws {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
         child.arguments = ["--fixture"]
@@ -125,8 +128,17 @@ struct EditLearningNativeChecks {
         settings.automaticEditLearningEnabled = enabled
         let tracker = EditLearningTracker(store: store, settings: settings)
         defer { tracker.abandon() }
-        var notices = 0
-        tracker.onLearned = { notices += 1 }
+        var checked: [LearnedWordPair] = []
+        var proposal: [LearnedWordPair] = []
+        var approve: (([LearnedWordPair]) -> Void)?
+        tracker.validate = { pairs in
+            checked = pairs
+            return approvedByModel ? pairs : []
+        }
+        tracker.onProposal = { pairs, accept in
+            proposal = pairs
+            approve = accept
+        }
         try await TextInserter().insert(text: inserted, target: target)
         tracker.start(field)
         try await Task.sleep(nanoseconds: 650_000_000)
@@ -138,16 +150,26 @@ struct EditLearningNativeChecks {
         try await Task.sleep(nanoseconds: 800_000_000)
         kill(child.processIdentifier, SIGUSR2)
         for _ in 0..<40 {
-            if !store.entries.isEmpty { break }
+            if approve != nil || (!approvedByModel && !checked.isEmpty) { break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         if !enabled {
-            guard store.entries.isEmpty, notices == 0 else { throw Failure(message: "Disabled learning still stored a correction") }
+            guard store.entries.isEmpty, checked.isEmpty, proposal.isEmpty else {
+                throw Failure(message: "Disabled learning processed or stored a correction")
+            }
             return
         }
-        guard store.entries.map(\.pair) == [expected], notices == 1 else {
-            throw Failure(message: "Unexpected learning or missing notice: \(store.entries)")
+        guard checked == [expected], store.entries.isEmpty, EditLearningStore(defaults: defaults).entries.isEmpty else {
+            throw Failure(message: "Candidate missing or correction stored before approval")
         }
+        if !approvedByModel {
+            guard proposal.isEmpty, approve == nil else { throw Failure(message: "Rejected correction was proposed") }
+            return
+        }
+        guard proposal == [expected], let approve else { throw Failure(message: "Missing correction proposal") }
+        approve([.init(from: "another", to: "word")])
+        guard store.entries.isEmpty else { throw Failure(message: "Stored a correction outside the proposal") }
+        approve(proposal)
         let reopened = EditLearningStore(defaults: defaults)
         guard VocabularyCorrections.apply(inserted, rules: reopened.rules) == inserted.replacingOccurrences(of: expected.from, with: expected.to) else {
             throw Failure(message: "Learned correction did not apply on the next transcription")

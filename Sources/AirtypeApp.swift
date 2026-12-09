@@ -137,7 +137,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         appState?.stopBackgroundTasks()
-        EditLearningTracker.shared.settle()
+        EditLearningTracker.shared.abandon()
         EditLearningNoticeController.shared.hide()
         statusBarController = nil
         appState = nil
@@ -592,9 +592,11 @@ class AppState: ObservableObject {
         if let app = NSWorkspace.shared.frontmostApplication {
             Task.detached(priority: .utility) { DictationTarget.prepareAccessibility(for: app) }
         }
-        EditLearningTracker.shared.onLearned = { [weak self] in
-            guard let self, !self.isRecording, !self.isProcessing, !self.isReviewing else { return }
-            EditLearningNoticeController.shared.show()
+        EditLearningTracker.shared.validate = { [service = enhancementService] pairs in
+            await service.validateEditCorrections(pairs)
+        }
+        EditLearningTracker.shared.onProposal = { pairs, accept in
+            EditLearningNoticeController.shared.show(pairs, onAccept: accept)
         }
         floatingVisibilityObserver = floatingWindowManager.$isVisible.sink { [weak self] visible in
             self?.hotkeyManager.setEscapeEnabled(visible)
@@ -846,7 +848,6 @@ class AppState: ObservableObject {
         // Set the intent before awaiting microphone permission so a key-up
         // event that arrives during startup still belongs to this recording.
         EditLearningTracker.shared.settle()
-        EditLearningNoticeController.shared.hide()
         restoreDictationAudio()
         sessionIsTranslation = mode == .translateToTargetLanguage
         recordingMode = mode

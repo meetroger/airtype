@@ -832,7 +832,13 @@ struct MainView: View {
         }
         SettingsCardDivider()
         Toggle("Learn corrections made after insertion", isOn: $settings.automaticEditLearningEnabled)
-        Text("Learns short corrections in the editor and stores them on this Mac.")
+            .onChange(of: settings.automaticEditLearningEnabled) { _, enabled in
+                if !enabled {
+                    EditLearningTracker.shared.abandon()
+                    EditLearningNoticeController.shared.hide()
+                }
+            }
+        Text("Checks short word pairs with your AI model and saves corrections you approve on this Mac.")
             .font(.system(size: 11)).foregroundStyle(.secondary)
         if editLearning.canUndo {
             Button("Undo last learned correction") {
@@ -884,9 +890,9 @@ struct MainView: View {
         }
         SettingsCardDivider()
         Toggle("Use nearby cursor text for spelling", isOn: $settings.cursorContextEnabled)
-        Toggle("Allow cursor context to be sent to cloud AI", isOn: $settings.allowCloudContext)
-            .disabled(!settings.cursorContextEnabled)
-        Text("Reads up to 400 characters near the cursor for this recording.")
+        Toggle("Allow editor text to be sent to remote AI", isOn: $settings.allowCloudContext)
+            .disabled(!settings.cursorContextEnabled && !settings.automaticEditLearningEnabled)
+        Text("Applies to nearby cursor text and word pairs checked for correction learning.")
             .font(.system(size: 11))
             .foregroundStyle(Theme.textSecondary)
         SettingsCardDivider()

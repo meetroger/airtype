@@ -8,6 +8,7 @@ enum EnhancementProvider: String {
 enum TranslationTargetLanguage: String { case english = "English", japanese = "Japanese" }
 struct Entry { var pair: Pair }; struct Pair { var to: String }
 class EditLearningStore { static let shared = EditLearningStore(); var entries = [Entry(pair: Pair(to: "PRIVATE_LEARNED"))] }
+struct LearnedWordPair: Codable, Equatable, Sendable { let from: String; let to: String }
 class Settings {
  static let shared = Settings(); static let defaultEnhancementPrompt = "PRIVATE_PROMPT"
  var enhancementEnabled = false; var enhancementProvider = EnhancementProvider.preset
@@ -164,6 +165,7 @@ class MockProtocol: URLProtocol {
   precondition(modelLogs.isEmpty)
   print("Model check tests passed: success, empty output, HTTP failure, malformed response, and request privacy.")
 
+  await checkEditCorrectionValidation()
   try await checkMLXVLMRequests(settings: settings, service: service)
   try await checkStreaming(service: service)
   try await checkNetworkPrewarm(settings: settings, service: service)
@@ -171,6 +173,58 @@ class MockProtocol: URLProtocol {
   try await checkCrossProviderBackup(settings: settings, service: service)
   try await checkFirstTextTimeout()
   try await checkPrimaryHealth()
+ }
+
+ @MainActor
+ static func checkEditCorrectionValidation() async {
+  let settings = Settings()
+  let service = EnhancementService(settings: settings)
+  let candidates = [LearnedWordPair(from: "杰森", to: "JSON"), LearnedWordPair(from: "下周", to: "明天")]
+  let initialBody = MockProtocol.body
+  defer { MockProtocol.body = initialBody; MockProtocol.status = 200 }
+  func respond(_ content: String) {
+   let data = try! JSONSerialization.data(withJSONObject: ["choices": [["message": ["role": "assistant", "content": content]]]])
+   MockProtocol.body = String(decoding: data, as: UTF8.self)
+  }
+  settings.allowCloudContext = false
+  MockProtocol.requests.removeAll()
+  let blocked = await service.validateEditCorrections(candidates)
+  precondition(blocked.isEmpty && MockProtocol.requests.isEmpty)
+
+  settings.enhancementProvider = .custom
+  settings.currentEnhancementBaseURL = "http://127.0.0.1:8080/v1"
+  respond("[true, false]")
+  let accepted = await service.validateEditCorrections(candidates)
+  precondition(!settings.enhancementEnabled && accepted == [candidates[0]])
+  let request = MockProtocol.requests.last!
+  let sent = try! JSONDecoder().decode([LearnedWordPair].self, from: Data(request.messages.last!.content.utf8))
+  precondition(sent == candidates && request.transientContext == nil)
+  precondition(request.messages.first?.content.contains("pinyin") == true)
+  precondition(request.messages.allSatisfy { !$0.content.contains("PRIVATE_") })
+
+  for invalid in ["[true]", "[true, true, false]", "[true, \"yes\"]", "{\"to\":\"unverified\"}"] {
+   respond(invalid)
+   let rejected = await service.validateEditCorrections(candidates)
+   precondition(rejected.isEmpty)
+  }
+  MockProtocol.status = 503
+  let failed = await service.validateEditCorrections(candidates)
+  precondition(failed.isEmpty && modelLogs.isEmpty)
+  settings.backupLLMProvider = .custom
+  settings.backupLLMBaseURL = "https://backup.invalid/v1"
+  settings.backupLLMModel = "edit-backup"
+  MockProtocol.status = 200
+  MockProtocol.failingModels = [settings.currentEnhancementModel]
+  defer { MockProtocol.failingModels = [] }
+  respond("[true, false]")
+  MockProtocol.requests.removeAll()
+  let blockedFallback = await service.validateEditCorrections(candidates)
+  precondition(blockedFallback.isEmpty && MockProtocol.requests.map(\.model) == [settings.currentEnhancementModel])
+  settings.allowCloudContext = true
+  MockProtocol.requests.removeAll()
+  let allowedFallback = await service.validateEditCorrections(candidates)
+  precondition(allowedFallback == [candidates[0]] && MockProtocol.requests.last?.model == "edit-backup")
+  print("Edit correction model checks passed: phonetic prompt, pair-only payload, strict verdicts, failure and remote access.")
  }
 
  @MainActor

@@ -81,12 +81,15 @@ final class EditLearningField: @unchecked Sendable {
 @MainActor
 final class EditLearningTracker {
     static let shared = EditLearningTracker(store: .shared, settings: .shared)
-    var onLearned: (() -> Void)?
+    var validate: ([LearnedWordPair]) async -> [LearnedWordPair] = { _ in [] }
+    var onProposal: (([LearnedWordPair], @escaping ([LearnedWordPair]) -> Void) -> Void)?
     private let store: EditLearningStore
     private let settings: Settings
     private var task: Task<Void, Never>?
     private var session: EditLearningSession?
     private var token: UUID?
+    private var validationTask: Task<Void, Never>?
+    private var batchesAwaitingValidation: [[LearnedWordPair]] = []
 
     init(store: EditLearningStore, settings: Settings) { self.store = store; self.settings = settings }
 
@@ -108,7 +111,9 @@ final class EditLearningTracker {
                 let outcome = session.observe(reading, now: ProcessInfo.processInfo.systemUptime)
                 self.session = session
                 if case .finished(let pairs) = outcome {
-                    self.abandon(); self.learn(pairs); return
+                    self.stopObserving()
+                    self.propose(pairs)
+                    return
                 }
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
@@ -117,20 +122,51 @@ final class EditLearningTracker {
 
     func settle() {
         let outcome = session?.finish()
-        abandon()
-        if case .finished(let pairs) = outcome { learn(pairs) }
+        stopObserving()
+        if case .finished(let pairs) = outcome { propose(pairs) }
     }
+
     func abandon() {
+        stopObserving()
+        validationTask?.cancel()
+        validationTask = nil
+        batchesAwaitingValidation.removeAll()
+    }
+
+    private func stopObserving() {
         token = nil; session = nil; task?.cancel(); task = nil
     }
-    private func learn(_ pairs: [LearnedWordPair]) {
-        guard settings.automaticEditLearningEnabled,
-              store.learn(pairs, manualRules: settings.correctionPairs) else { return }
-        onLearned?()
+
+    private func propose(_ pairs: [LearnedWordPair]) {
+        guard settings.automaticEditLearningEnabled else { return }
+        let candidates = store.eligiblePairs(pairs, manualRules: settings.correctionPairs)
+        guard !candidates.isEmpty else { return }
+        batchesAwaitingValidation.append(candidates)
+        guard validationTask == nil else { return }
+        validationTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            while settings.automaticEditLearningEnabled, !batchesAwaitingValidation.isEmpty {
+                let batch = batchesAwaitingValidation.removeFirst()
+                let eligible = store.eligiblePairs(batch, manualRules: settings.correctionPairs)
+                guard !eligible.isEmpty else { continue }
+                let passed = await validate(eligible)
+                guard !Task.isCancelled else { return }
+                guard settings.automaticEditLearningEnabled else { break }
+                let proposed = store.eligiblePairs(eligible.filter { passed.contains($0) },
+                                                   manualRules: settings.correctionPairs)
+                guard !proposed.isEmpty else { continue }
+                onProposal?(proposed) { [weak self] selected in
+                    guard let self, settings.automaticEditLearningEnabled else { return }
+                    store.learn(proposed.filter { selected.contains($0) }, manualRules: settings.correctionPairs)
+                }
+            }
+            batchesAwaitingValidation.removeAll()
+            validationTask = nil
+        }
     }
 }
 
-/// An inactive notice with a real Undo button; it never takes editor focus.
+/// Asks before saving a replacement without taking keyboard focus from the editor.
 @MainActor
 final class EditLearningNoticeController {
     static let shared = EditLearningNoticeController()
@@ -138,49 +174,100 @@ final class EditLearningNoticeController {
         override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { false }
     }
+    private struct Proposal {
+        let id = UUID()
+        let pairs: [LearnedWordPair]
+        let accept: ([LearnedWordPair]) -> Void
+    }
     private var panel: NSPanel?
     private var dismissTask: Task<Void, Never>?
+    private var proposals: [Proposal] = []
 
-    func show() {
-        guard !EditLearningStore.shared.latestPairs.isEmpty else { return }
-        hide()
-        let panel = NoticePanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 76),
+    func show(_ pairs: [LearnedWordPair], onAccept: @escaping ([LearnedWordPair]) -> Void) {
+        guard !pairs.isEmpty, !proposals.contains(where: { $0.pairs == pairs }) else { return }
+        proposals.append(Proposal(pairs: pairs, accept: onAccept))
+        if panel == nil { presentNext() }
+    }
+
+    private func presentNext() {
+        guard let proposal = proposals.first else { return }
+        let width: CGFloat = 500
+        let height: CGFloat = 76 + CGFloat(proposal.pairs.count - 1) * 24
+        let panel = NoticePanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isOpaque = false; panel.backgroundColor = .clear
         panel.hidesOnDeactivate = false
-        panel.contentView = NSHostingView(rootView: EditLearningNoticeView())
+        panel.contentView = NSHostingView(rootView: EditLearningNoticeView(
+            pairs: proposal.pairs,
+            onAccept: { [weak self] selected in self?.resolve(proposal.id, selected: selected) },
+            onSkip: { [weak self] in self?.resolve(proposal.id) }
+        ).frame(width: width, height: height)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)))
         if let frame = FocusedScreenLocator.current()?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: frame.midX - 250, y: frame.minY + 28))
+            panel.setFrameOrigin(NSPoint(x: frame.midX - width / 2, y: frame.minY + 28))
         }
         self.panel = panel
         panel.orderFrontRegardless()
         dismissTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
-            self?.hide()
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            self?.resolve(proposal.id)
         }
     }
-    func hide() { dismissTask?.cancel(); dismissTask = nil; panel?.orderOut(nil); panel = nil }
+
+    private func resolve(_ id: UUID, selected: [LearnedWordPair] = []) {
+        guard let proposal = proposals.first, proposal.id == id else { return }
+        closePanel()
+        proposals.removeFirst()
+        if !selected.isEmpty { proposal.accept(selected) }
+        presentNext()
+    }
+
+    func hide() {
+        closePanel()
+        proposals.removeAll()
+    }
+
+    private func closePanel() {
+        dismissTask?.cancel()
+        dismissTask = nil
+        panel?.orderOut(nil)
+        panel = nil
+    }
 }
 
 private struct EditLearningNoticeView: View {
-    @ObservedObject private var store = EditLearningStore.shared
+    let pairs: [LearnedWordPair]
+    let onAccept: ([LearnedWordPair]) -> Void
+    let onSkip: () -> Void
+    @State private var excluded: Set<Int> = []
+
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Learned your correction").font(.system(size: 12, weight: .semibold))
-                Text(store.latestPairs.map { "\($0.from) → \($0.to)" }.joined(separator: ", "))
-                    .font(.system(size: 12)).lineLimit(1)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(pairs.count == 1 ? "Learn this correction?" : "Learn these corrections?")
+                    .font(.system(size: 12, weight: .semibold))
+                ForEach(pairs.indices, id: \.self) { index in
+                    let pair = pairs[index]
+                    let label = Text("\(pair.from) → \(pair.to)").font(.system(size: 12))
+                    if pairs.count == 1 {
+                        label
+                    } else {
+                        Toggle(isOn: Binding(
+                            get: { !excluded.contains(index) },
+                            set: { if $0 { excluded.remove(index) } else { excluded.insert(index) } }
+                        )) { label }
+                            .toggleStyle(.checkbox)
+                    }
+                }
             }
-            Spacer()
-            Button("Undo") { store.undoLast(); EditLearningTracker.shared.abandon(); EditLearningNoticeController.shared.hide() }
-            Button { EditLearningNoticeController.shared.hide() } label: { Image(systemName: "xmark") }
-                .buttonStyle(.plain).help("Dismiss")
+            Spacer(minLength: 0)
+            Button("Skip", action: onSkip)
+            Button("Learn") { onAccept(pairs.indices.filter { !excluded.contains($0) }.map { pairs[$0] }) }
+                .buttonStyle(.borderedProminent)
+                .disabled(excluded.count == pairs.count)
         }
         .padding(14)
-        .frame(width: 500, height: 76)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 }

@@ -2,7 +2,7 @@ import Foundation
 import NaturalLanguage
 import Combine
 
-struct LearnedWordPair: Codable, Equatable {
+struct LearnedWordPair: Codable, Equatable, Sendable {
     let from: String
     let to: String
 }
@@ -22,6 +22,8 @@ enum EditCorrectionExtractor {
                   length: settled.utf16.count - prefix.utf16.count - suffix.utf16.count), in: settled) else { return [] }
         let edited = String(settled[range])
         guard !edited.isEmpty, edited != inserted, edited.utf16.count <= maxTextLength else { return [] }
+        let total = weight(inserted), editedTotal = weight(edited)
+        guard abs(total - editedTotal) <= max(2, max(total, editedTotal) / 2) else { return [] }
         let a = units(inserted), b = units(edited)
         guard a.count <= 512, b.count <= 512 else { return [] }
         // Bounded LCS keeps complete local word boundaries, including CJK.
@@ -64,12 +66,11 @@ enum EditCorrectionExtractor {
             }
         }
         if let current { hunks.append(current) }
-        let total = weight(inserted)
         guard hunks.count <= 3, removedWeight * 3 <= total * 2, addedWeight <= total * 2 else { return [] }
         var result: [LearnedWordPair] = []
         for hunk in hunks {
             let pair = LearnedWordPair(from: trim(hunk.removed), to: trim(hunk.added))
-            guard valid(pair) else { continue }
+            guard valid(pair), comparableLengths(pair) else { continue }
             if pair.from.lowercased() == pair.to.lowercased() {
                 // Lowercase stylistic edits and sentence-initial capitals are not terms.
                 let before = a.prefix(hunk.start).joined().trimmingCharacters(in: .whitespaces)
@@ -79,6 +80,20 @@ enum EditCorrectionExtractor {
             if !result.contains(pair) { result.append(pair) }
         }
         return result
+    }
+
+    private static func comparableLengths(_ pair: LearnedWordPair) -> Bool {
+        let left = weight(pair.from), right = weight(pair.to)
+        if abs(left - right) <= max(1, max(left, right) / 3) { return true }
+        // A Mandarin transcription and a Latin spelling use different numbers of characters.
+        let han = #"\p{Han}"#
+        let leftHasHan = pair.from.range(of: han, options: .regularExpression) != nil
+        let rightHasHan = pair.to.range(of: han, options: .regularExpression) != nil
+        guard leftHasHan != rightHasHan else { return false }
+        let romanized = leftHasHan ? pair.from : pair.to
+        guard let pinyin = romanized.applyingTransform(.mandarinToLatin, reverse: false) else { return false }
+        let pinyinLength = weight(pinyin), latinLength = leftHasHan ? right : left
+        return abs(pinyinLength - latinLength) <= max(2, max(pinyinLength, latinLength) / 3)
     }
 
     static func valid(_ pair: LearnedWordPair) -> Bool {
@@ -185,12 +200,18 @@ final class EditLearningStore: ObservableObject {
     private let key = "automatic_edit_learning_state"
     var entries: [Entry] { state.entries }
     var canUndo: Bool { state.undo != nil }
-    var latestPairs: [LearnedWordPair] { state.undo?.learned.map(\.pair) ?? [] }
     var rules: String { entries.map { "\($0.pair.from) => \($0.pair.to)" }.joined(separator: "\n") }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         state = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
+    }
+
+    func eligiblePairs(_ pairs: [LearnedWordPair], manualRules: String) -> [LearnedWordPair] {
+        let manual = Set(VocabularyCorrections.pairs(from: manualRules).map(\.0))
+        return pairs.filter { pair in
+            !manual.contains(pair.from) && !entries.contains { $0.pair == pair }
+        }
     }
 
     @discardableResult
