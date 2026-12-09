@@ -27,7 +27,7 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>Airtype needs microphone access to record your voice for transcription.</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Airtype needs accessibility access to insert text at your cursor position.</string>
+	<string>Airtype uses Automation to pause media while you dictate and resume it when you finish.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

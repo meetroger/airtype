@@ -355,12 +355,35 @@ struct MainView: View {
                         Text("Mute system audio while recording")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Restore the previous audio state after transcription finishes")
+                        Text("Fade back to the previous volume when dictation finishes")
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.textSecondary)
                     }
                 }
                 .toggleStyle(.switch)
+
+                SettingsCardDivider()
+
+                Toggle(isOn: $settings.pauseMediaDuringDictation) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pause media during dictation")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Pause Apple Music, Spotify, and Google Chrome while you dictate, then resume playback.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                if settings.pauseMediaDuringDictation {
+                    Text("For Chrome, enable View → Developer → Allow JavaScript from Apple Events.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                }
 
                 SettingsCardDivider()
 

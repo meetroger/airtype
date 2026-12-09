@@ -416,6 +416,7 @@ class Settings: ObservableObject {
         static let localMLXDownloadURLs = "local_mlx_download_urls"
         static let localMLXChecksums = "local_mlx_checksums"
         static let muteSystemAudioWhileRecording = "mute_system_audio_while_recording"
+        static let pauseMediaDuringDictation = "pause_media_during_dictation"
         static let selectedAudioInputDeviceUID = "selected_audio_input_device_uid"
 
         // Enhancement
@@ -542,6 +543,10 @@ class Settings: ObservableObject {
 
     @Published var muteSystemAudioWhileRecording: Bool {
         didSet { defaults.set(muteSystemAudioWhileRecording, forKey: Keys.muteSystemAudioWhileRecording) }
+    }
+
+    @Published var pauseMediaDuringDictation: Bool {
+        didSet { defaults.set(pauseMediaDuringDictation, forKey: Keys.pauseMediaDuringDictation) }
     }
 
     @Published var selectedAudioInputDeviceUID: String {
@@ -960,6 +965,7 @@ class Settings: ObservableObject {
         self.localMLXDownloadURLs = defaults.dictionary(forKey: Keys.localMLXDownloadURLs) as? [String: String] ?? [:]
         self.localMLXChecksums = defaults.dictionary(forKey: Keys.localMLXChecksums) as? [String: String] ?? [:]
         self.muteSystemAudioWhileRecording = defaults.object(forKey: Keys.muteSystemAudioWhileRecording) as? Bool ?? false
+        self.pauseMediaDuringDictation = defaults.bool(forKey: Keys.pauseMediaDuringDictation)
         self.selectedAudioInputDeviceUID = defaults.string(forKey: Keys.selectedAudioInputDeviceUID) ?? ""
 
         // Enhancement settings

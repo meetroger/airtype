@@ -43,6 +43,8 @@
 		A10020000000000000000020 /* MLXAudioRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20020000000000000000020 /* MLXAudioRunner.swift */; };
         A10023000000000000000023 /* LocalDraftWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20023000000000000000023 /* LocalDraftWorker.swift */; };
 		A10021000000000000000021 /* SystemAudioMuter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20021000000000000000021 /* SystemAudioMuter.swift */; };
+		A10021000000000000000022 /* MediaPlaybackPauser.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20021000000000000000022 /* MediaPlaybackPauser.swift */; };
+		A10021000000000000000023 /* ChromeMediaPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20021000000000000000023 /* ChromeMediaPlayback.swift */; };
 		A10022000000000000000022 /* AudioInputDeviceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20022000000000000000022 /* AudioInputDeviceManager.swift */; };
 		B10000000000000000000001 = {isa = PBXBuildFile; fileRef = B20000000000000000000001; };
         B10000000000000000000002 = {isa = PBXBuildFile; fileRef = B20000000000000000000002; };
@@ -84,6 +86,8 @@
 		A20020000000000000000020 /* MLXAudioRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MLXAudioRunner.swift; sourceTree = "<group>"; };
         A20023000000000000000023 /* LocalDraftWorker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDraftWorker.swift; sourceTree = "<group>"; };
 		A20021000000000000000021 /* SystemAudioMuter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAudioMuter.swift; sourceTree = "<group>"; };
+		A20021000000000000000022 /* MediaPlaybackPauser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPlaybackPauser.swift; sourceTree = "<group>"; };
+		A20021000000000000000023 /* ChromeMediaPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeMediaPlayback.swift; sourceTree = "<group>"; };
 		A20022000000000000000022 /* AudioInputDeviceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioInputDeviceManager.swift; sourceTree = "<group>"; };
 		A20012000000000000000012 /* WhisperService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhisperService.swift; sourceTree = "<group>"; };
 		A30000000000000000000001 /* Airtype.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Airtype.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -192,6 +196,8 @@
 				A20020000000000000000020 /* MLXAudioRunner.swift */,
                 A20023000000000000000023 /* LocalDraftWorker.swift */,
 				A20021000000000000000021 /* SystemAudioMuter.swift */,
+				A20021000000000000000022 /* MediaPlaybackPauser.swift */,
+				A20021000000000000000023 /* ChromeMediaPlayback.swift */,
 				A20022000000000000000022 /* AudioInputDeviceManager.swift */,
 				A20012000000000000000012 /* WhisperService.swift */,
 				A50000000000000000000007 /* StreamingTranscription */,
@@ -333,6 +339,8 @@
 				A10020000000000000000020 /* MLXAudioRunner.swift in Sources */,
                 A10023000000000000000023 /* LocalDraftWorker.swift in Sources */,
 				A10021000000000000000021 /* SystemAudioMuter.swift in Sources */,
+				A10021000000000000000022 /* MediaPlaybackPauser.swift in Sources */,
+				A10021000000000000000023 /* ChromeMediaPlayback.swift in Sources */,
 				A10022000000000000000022 /* AudioInputDeviceManager.swift in Sources */,
 				A10012000000000000000012 /* WhisperService.swift in Sources */,
 				A10016000000000000000016 /* StreamingTranscriptionProtocol.swift in Sources */,

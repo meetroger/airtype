@@ -502,7 +502,9 @@ class AppState: ObservableObject {
     @Published var canUndoCorrection = false
     private var learnedCorrectionPairs: String?
     private var previousCorrectionPairs: String?
-    let systemAudioMuter = SystemAudioMuter()
+    private let systemAudioMuter = SystemAudioMuter()
+    private let mediaPlaybackPauser = MediaPlaybackPauser()
+    private var dictationAudioSession: UUID?
     let hotkeyManager = HotkeyManager()
     let floatingWindowManager = FloatingWindowManager.shared
     private var streamingCapture: StreamingAudioCapture?
@@ -845,6 +847,7 @@ class AppState: ObservableObject {
         // event that arrives during startup still belongs to this recording.
         EditLearningTracker.shared.settle()
         EditLearningNoticeController.shared.hide()
+        restoreDictationAudio()
         sessionIsTranslation = mode == .translateToTargetLanguage
         recordingMode = mode
         deliverySession = UUID()
@@ -901,8 +904,14 @@ class AppState: ObservableObject {
                 debugLog("Recording started, saving to: \(url.path)")
             }
 
+            dictationAudioSession = session
             if settings.muteSystemAudioWhileRecording {
                 systemAudioMuter.mute()
+            } else {
+                systemAudioMuter.restore()
+            }
+            if settings.pauseMediaDuringDictation {
+                mediaPlaybackPauser.pause()
             }
 
             isRecording = true
@@ -1142,8 +1151,6 @@ class AppState: ObservableObject {
                 streamOutput("\n--- Punctuation formatted ---")
                 streamOutput(transcription)
             }
-            systemAudioMuter.restore()
-
             if transcription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw WhisperError.emptyRecording
             }
@@ -1207,17 +1214,18 @@ class AppState: ObservableObject {
         stopLocalDrafts()
         finishLocalASRPrewarm()
 
-        // Keep other audio muted through transcription/enhancement, and always
-        // restore the exact prior output state on every completion path.
         defer {
             if session == deliverySession {
                 if !partialModelText.isEmpty { partialModelText = "" }
                 if activeFallbackModel != nil { activeFallbackModel = nil }
+                cursorContextTask?.cancel()
+                cursorContextTask = nil
+                // A requested review is part of dictation. Release audio if a failure shows the preview.
+                if !isReviewing || lastError != nil {
+                    restoreDictationAudio()
+                }
             }
-            cursorContextTask?.cancel()
-            cursorContextTask = nil
             cancelLocalLLMPrewarm()
-            systemAudioMuter.restore()
         }
 
         if shouldUseStreaming {
@@ -1352,8 +1360,6 @@ class AppState: ObservableObject {
                 streamOutput("\n--- Punctuation formatted ---")
                 streamOutput(transcription)
             }
-            systemAudioMuter.restore()
-
             // Check for empty transcription
             if transcription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw WhisperError.emptyRecording
@@ -1419,6 +1425,18 @@ class AppState: ObservableObject {
         primaryLLMHealthTask?.cancel()
         cancelLocalLLMPrewarm()
         stopLocalDrafts()
+        dictationAudioSession = nil
+        systemAudioMuter.restore(fadeIn: false)
+        mediaPlaybackPauser.shutDown()
+    }
+
+    private func restoreDictationAudio() {
+        guard let session = dictationAudioSession else { return }
+        mediaPlaybackPauser.resume { [weak self] in
+            guard let self, self.dictationAudioSession == session else { return }
+            self.dictationAudioSession = nil
+            self.systemAudioMuter.restore()
+        }
     }
 
     private func stopLocalDrafts() {
@@ -1567,6 +1585,9 @@ class AppState: ObservableObject {
                 if deliverySession == session {
                     isProcessing = false
                     processingTask = nil
+                    if !isReviewing || lastError != nil {
+                        restoreDictationAudio()
+                    }
                 }
             }
             floatingWindowManager.resignKey()
@@ -1595,6 +1616,7 @@ class AppState: ObservableObject {
             dictationTarget = nil
             isReviewing = false
             lastError = nil
+            restoreDictationAudio()
             floatingWindowManager.resignKeyAndActivatePreviousApp()
             floatingWindowManager.hide()
         }
@@ -1785,7 +1807,7 @@ class AppState: ObservableObject {
         sharedShortcutStartedRecording = false
         sharedShortcutStopsToggle = false
         partialTranscription = ""
-        systemAudioMuter.restore()
+        restoreDictationAudio()
     }
 
     func cancelProcessing() {
@@ -1827,7 +1849,7 @@ class AppState: ObservableObject {
         activeFallbackModel = nil
         lastError = nil
         lastNotice = "Processing cancelled"
-        systemAudioMuter.restore()
+        restoreDictationAudio()
         hideFloatingWindowAfterFeedback()
         // Re-establish streaming pre-connection if needed
         preconnectStreamingIfNeeded()
