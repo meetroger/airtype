@@ -85,6 +85,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 
 struct MainView: View {
     static let windowSize = CGSize(width: 676, height: 700)
+    private static let automationSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
 
     @ObservedObject private var editLearning = EditLearningStore.shared
     @ObservedObject var settings: Settings
@@ -350,39 +351,29 @@ struct MainView: View {
             }
 
             SettingsCard {
-                Toggle(isOn: $settings.muteSystemAudioWhileRecording) {
+                Toggle(isOn: $settings.pauseAndMuteDuringDictation) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Mute system audio while recording")
+                        Text("Pause media and mute system audio")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Fade back to the previous volume when dictation finishes")
+                        Text("Pause Apple Music, Spotify, and Google Chrome while you dictate, then resume and fade audio back in.")
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.textSecondary)
                     }
                 }
                 .toggleStyle(.switch)
 
-                SettingsCardDivider()
-
-                Toggle(isOn: $settings.pauseMediaDuringDictation) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Pause media during dictation")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Theme.textPrimary)
-                        Text("Pause Apple Music, Spotify, and Google Chrome while you dictate, then resume playback.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.textSecondary)
+                if settings.pauseAndMuteDuringDictation {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("When macOS asks, allow AirType to control your player.")
+                        Link("Open Automation Settings", destination: Self.automationSettingsURL)
+                        Text("For Chrome, enable View → Developer → Allow JavaScript from Apple Events.")
                     }
-                }
-                .toggleStyle(.switch)
-
-                if settings.pauseMediaDuringDictation {
-                    Text("For Chrome, enable View → Developer → Allow JavaScript from Apple Events.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
                 }
 
                 SettingsCardDivider()

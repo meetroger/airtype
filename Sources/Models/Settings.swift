@@ -415,8 +415,9 @@ class Settings: ObservableObject {
         static let localMLXInstalledModels = "local_mlx_installed_models"
         static let localMLXDownloadURLs = "local_mlx_download_urls"
         static let localMLXChecksums = "local_mlx_checksums"
-        static let muteSystemAudioWhileRecording = "mute_system_audio_while_recording"
-        static let pauseMediaDuringDictation = "pause_media_during_dictation"
+        static let pauseAndMuteDuringDictation = "pause_and_mute_during_dictation"
+        static let legacyMuteSystemAudio = "mute_system_audio_while_recording"
+        static let legacyPauseMedia = "pause_media_during_dictation"
         static let selectedAudioInputDeviceUID = "selected_audio_input_device_uid"
 
         // Enhancement
@@ -541,12 +542,8 @@ class Settings: ObservableObject {
         didSet { defaults.set(localMLXChecksums, forKey: Keys.localMLXChecksums) }
     }
 
-    @Published var muteSystemAudioWhileRecording: Bool {
-        didSet { defaults.set(muteSystemAudioWhileRecording, forKey: Keys.muteSystemAudioWhileRecording) }
-    }
-
-    @Published var pauseMediaDuringDictation: Bool {
-        didSet { defaults.set(pauseMediaDuringDictation, forKey: Keys.pauseMediaDuringDictation) }
+    @Published var pauseAndMuteDuringDictation: Bool {
+        didSet { defaults.set(pauseAndMuteDuringDictation, forKey: Keys.pauseAndMuteDuringDictation) }
     }
 
     @Published var selectedAudioInputDeviceUID: String {
@@ -964,8 +961,13 @@ class Settings: ObservableObject {
         self.localMLXInstalledModels = defaults.stringArray(forKey: Keys.localMLXInstalledModels) ?? []
         self.localMLXDownloadURLs = defaults.dictionary(forKey: Keys.localMLXDownloadURLs) as? [String: String] ?? [:]
         self.localMLXChecksums = defaults.dictionary(forKey: Keys.localMLXChecksums) as? [String: String] ?? [:]
-        self.muteSystemAudioWhileRecording = defaults.object(forKey: Keys.muteSystemAudioWhileRecording) as? Bool ?? false
-        self.pauseMediaDuringDictation = defaults.bool(forKey: Keys.pauseMediaDuringDictation)
+        let savedPauseAndMute = defaults.object(forKey: Keys.pauseAndMuteDuringDictation) as? Bool
+        let pauseAndMute = savedPauseAndMute ?? (defaults.bool(forKey: Keys.legacyMuteSystemAudio)
+            || defaults.bool(forKey: Keys.legacyPauseMedia))
+        self.pauseAndMuteDuringDictation = pauseAndMute
+        if savedPauseAndMute == nil {
+            defaults.set(pauseAndMute, forKey: Keys.pauseAndMuteDuringDictation)
+        }
         self.selectedAudioInputDeviceUID = defaults.string(forKey: Keys.selectedAudioInputDeviceUID) ?? ""
 
         // Enhancement settings

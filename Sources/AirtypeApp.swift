@@ -905,13 +905,11 @@ class AppState: ObservableObject {
             }
 
             dictationAudioSession = session
-            if settings.muteSystemAudioWhileRecording {
+            if settings.pauseAndMuteDuringDictation {
                 systemAudioMuter.mute()
+                mediaPlaybackPauser.pause()
             } else {
                 systemAudioMuter.restore()
-            }
-            if settings.pauseMediaDuringDictation {
-                mediaPlaybackPauser.pause()
             }
 
             isRecording = true
