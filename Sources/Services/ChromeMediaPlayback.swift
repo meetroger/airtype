@@ -55,9 +55,12 @@ struct ChromeMediaPlayback {
     }
 
     private func elements(ofType type: OSType, in container: NSAppleEventDescriptor) -> [NSAppleEventDescriptor] {
-        guard let specifier = MediaApplication.objectSpecifier(
-            type: type, form: OSType(formAbsolutePosition),
-            data: NSAppleEventDescriptor(enumCode: OSType(kAEAll)), in: container
+        var all = OSType(kAEAll)
+        // Chrome's Cocoa scripting resolver expects an absolute ordinal for “every window/tab”.
+        guard let ordinal = NSAppleEventDescriptor(
+            descriptorType: DescType(typeAbsoluteOrdinal), bytes: &all, length: MemoryLayout<OSType>.size
+        ), let specifier = MediaApplication.objectSpecifier(
+            type: type, form: OSType(formAbsolutePosition), data: ordinal, in: container
         ), let reply = application.get(specifier), reply.descriptorType == DescType(typeAEList) else { return [] }
         return (0..<reply.numberOfItems).compactMap { reply.atIndex($0 + 1) }
     }
