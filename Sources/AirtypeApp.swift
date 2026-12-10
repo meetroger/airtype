@@ -775,10 +775,13 @@ class AppState: ObservableObject {
         }
 
         isStopRequested = true
+        let session = deliverySession
         processingTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.deliverySession == session, !Task.isCancelled else { return }
             await self.stopAndProcess()
-            self.isStopRequested = false
+            if self.deliverySession == session {
+                self.isStopRequested = false
+            }
         }
     }
 
@@ -1234,7 +1237,9 @@ class AppState: ObservableObject {
 
         let audioURL: URL
         do {
-            guard let completedURL = try await audioRecorder.stopRecording() else {
+            let completedURL = try await audioRecorder.stopRecording()
+            guard session == deliverySession, !Task.isCancelled else { return }
+            guard let completedURL else {
                 debugLog("No audio URL returned")
                 lastError = "No recording to process"
                 isRecording = false
@@ -1244,6 +1249,7 @@ class AppState: ObservableObject {
             }
             audioURL = completedURL
         } catch {
+            guard session == deliverySession, !Task.isCancelled else { return }
             debugLog("Failed to finalize recording: \(error)")
             lastError = error.localizedDescription
             isRecording = false
@@ -1349,6 +1355,8 @@ class AppState: ObservableObject {
                 )
             }
 
+            guard session == deliverySession else { return }
+            try Task.checkCancellation()
             let transcription = SpokenPunctuationFormatter.format(rawTranscription)
 
             debugLog("Raw transcription result: \(rawTranscription)")
@@ -1396,8 +1404,10 @@ class AppState: ObservableObject {
             hideFloatingWindowAfterFeedback(showNotice: lastNotice != nil)
         } catch is CancellationError {
             debugLog("Processing cancelled")
+            if session == deliverySession { cancelProcessing() }
             return
         } catch {
+            guard session == deliverySession, !Task.isCancelled else { return }
             debugLog("Error: \(error)")
             let isEmptyRecording: Bool
             if case WhisperError.emptyRecording = error { isEmptyRecording = true }
@@ -1774,6 +1784,8 @@ class AppState: ObservableObject {
 
     func cancelRecording() {
         deliverySession = UUID()
+        processingTask?.cancel()
+        processingTask = nil
         isReviewing = false
         reviewHistoryID = nil
         dictationTarget = nil

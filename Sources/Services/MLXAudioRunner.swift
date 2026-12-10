@@ -123,6 +123,9 @@ enum MLXAudioRunner {
             )
             clearUnusedMemory(context: "after transcription")
             return text
+        } catch is CancellationError {
+            clearUnusedMemory(context: "after cancelled transcription")
+            throw CancellationError()
         } catch let error as LocalMLXTranscriptionError {
             clearUnusedMemory(context: "after failed transcription")
             throw error
@@ -145,17 +148,74 @@ enum MLXAudioRunner {
             )
         }
 
+        try Task.checkCancellation()
         let audioURL = URL(fileURLWithPath: audioPath)
         let (_, audio) = try loadAudioArray(from: audioURL, sampleRate: 16_000)
+        try Task.checkCancellation()
         let model = try await qwenModel(for: modelID)
         try Task.checkCancellation()
-        let output = model.generate(audio: audio, language: normalizeLanguage(languageCode))
+        let text = try generateTranscript(model: model, audio: audio, language: normalizeLanguage(languageCode))
         try Task.checkCancellation()
-        let text = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty {
             throw LocalMLXTranscriptionError.emptyRecording
         }
         return text
+    }
+
+    private static func generateTranscript(model: Qwen3ASRModel, audio: MLXArray, language: String?) throws -> String {
+        guard let tokenizer = model.tokenizer else {
+            throw LocalMLXTranscriptionError.runtimeExecutionFailed("Qwen tokenizer is unavailable.")
+        }
+        let parameters = model.defaultGenerationParameters
+        let chunks = splitAudioIntoChunks(
+            audio, sampleRate: model.sampleRate, chunkDuration: parameters.chunkDuration,
+            minChunkDuration: parameters.minChunkDuration
+        )
+
+        var text: [String] = []
+        var remainingTokens = parameters.maxTokens
+        for (chunk, _) in chunks {
+            try Task.checkCancellation()
+            guard remainingTokens > 0 else { break }
+            let tokens = try generateTokens(model: model, audio: chunk, language: language, limit: remainingTokens)
+            remainingTokens -= tokens.count
+            text.append(transcriptText(tokenizer.decode(tokens: tokens), hasForcedLanguage: language != nil))
+            Memory.clearCache()
+        }
+        return text.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func transcriptText(_ decoded: String, hasForcedLanguage: Bool) -> String {
+        let text = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "language "
+        guard !hasForcedLanguage, text.hasPrefix(prefix), let marker = text.range(of: "<asr_text>"),
+              !text.dropFirst(prefix.count)[..<marker.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return text }
+        return text[marker.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // Use Qwen's generation primitives so cancellation can stop decoding between tokens.
+    // The packaged generate and generateStream entry points don't propagate caller cancellation.
+    private static func generateTokens(model: Qwen3ASRModel, audio: MLXArray, language: String?, limit: Int) throws -> [Int] {
+        let (features, attentionMask, audioTokenCount) = model.preprocessAudio(audio)
+        try Task.checkCancellation()
+        let inputIDs = model.buildPrompt(numAudioTokens: audioTokenCount, language: language)
+        let cache = model.makeCache()
+        var logits = model(inputIds: inputIDs, inputFeatures: features, featureAttentionMask: attentionMask, cache: cache)
+        eval(logits)
+
+        var tokens: [Int] = []
+        for _ in 0..<limit {
+            try Task.checkCancellation()
+            let token = logits[0..., -1, 0...].argMax(axis: -1).item(Int.self)
+            // Qwen's end-of-message and end-of-text token IDs.
+            if token == 151645 || token == 151643 { break }
+            tokens.append(token)
+            let nextID = MLXArray([Int32(token)]).expandedDimensions(axis: 0)
+            logits = model(inputIds: nextID, cache: cache)
+            eval(logits)
+        }
+        return tokens
     }
 
     private static func qwenModel(for modelID: String) async throws -> Qwen3ASRModel {
