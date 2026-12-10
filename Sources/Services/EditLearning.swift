@@ -66,7 +66,11 @@ enum EditCorrectionExtractor {
             }
         }
         if let current { hunks.append(current) }
-        guard hunks.count <= 3, removedWeight * 3 <= total * 2, addedWeight <= total * 2 else { return [] }
+        // A short dictated name or search term can be the entire replacement.
+        // It still has to pass the same pair-length and model checks.
+        let shortReplacement = hunks.count == 1 && max(total, editedTotal) <= 6
+        guard hunks.count <= 3,
+              shortReplacement || (removedWeight * 3 <= total * 2 && addedWeight <= total * 2) else { return [] }
         var result: [LearnedWordPair] = []
         for hunk in hunks {
             let pair = LearnedWordPair(from: trim(hunk.removed), to: trim(hunk.added))
@@ -136,9 +140,21 @@ enum EditCorrectionExtractor {
 }
 
 /// One tracked insertion: readings are already bounded and tied to its field.
-/// Timings follow Arion: 2s to observe paste, 15s edit idle, 60s maximum.
+/// Observe the paste within 2 seconds and allow up to a minute for edits.
 struct EditLearningSession {
-    enum Reading { case text(String), focusLost, cleared, failed, unsafe }
+    enum Reading {
+        case text(String), focusLost, cleared, failed, unsafe
+
+        var endReason: String {
+            switch self {
+            case .text: "observation complete"
+            case .focusLost: "editor focus changed"
+            case .cleared: "editor cleared"
+            case .failed: "editor read failed"
+            case .unsafe: "editor no longer safe to read"
+            }
+        }
+    }
     enum Outcome: Equatable { case watching, finished([LearnedWordPair]) }
     let inserted: String
     let prefix: String
@@ -146,16 +162,18 @@ struct EditLearningSession {
     let started: TimeInterval
     private(set) var baselineSeen = false
     private(set) var last: String?
+    var hasEdits: Bool { last.map { $0 != baseline } ?? false }
+    private let baseline: String
     private var changed: TimeInterval
     private var failures = 0
 
     init(inserted: String, prefix: String, suffix: String, now: TimeInterval) {
         self.inserted = inserted; self.prefix = prefix; self.suffix = suffix
+        baseline = prefix + inserted + suffix
         started = now; changed = now
     }
 
     mutating func observe(_ reading: Reading, now: TimeInterval) -> Outcome {
-        if case .unsafe = reading { return .finished([]) }
         switch reading {
         case .failed:
             failures += 1
@@ -165,7 +183,7 @@ struct EditLearningSession {
         case .text(let text):
             failures = 0
             if !baselineSeen {
-                if text == prefix + inserted + suffix { baselineSeen = true; last = text; changed = now }
+                if text == baseline { baselineSeen = true; last = text; changed = now }
             } else {
                 guard text.hasPrefix(prefix), text.hasSuffix(suffix) else { return .finished([]) }
                 if text != last { last = text; changed = now }
@@ -173,7 +191,7 @@ struct EditLearningSession {
         case .unsafe: return .finished([])
         }
         if !baselineSeen, now - started >= 2 { return .finished([]) }
-        if now - started >= 60 || (baselineSeen && now - changed >= 15) { return finish() }
+        if now - started >= 60 || (hasEdits && now - changed >= 5) { return finish() }
         return .watching
     }
 

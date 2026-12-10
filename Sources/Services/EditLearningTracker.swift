@@ -12,35 +12,53 @@ final class EditLearningField: @unchecked Sendable {
     let suffix: String
     let start: Int
     let outsideLength: Int
+    private let role: String
 
-    private init(target: DictationTarget, inserted: String, prefix: String, suffix: String, start: Int, outsideLength: Int) {
+    private init(target: DictationTarget, inserted: String, prefix: String, suffix: String,
+                 start: Int, outsideLength: Int, role: String) {
         self.target = target; self.inserted = inserted; self.prefix = prefix
         self.suffix = suffix; self.start = start; self.outsideLength = outsideLength
+        self.role = role
     }
 
     static func capture(target: DictationTarget, inserted: String) -> EditLearningField? {
-        guard !inserted.isEmpty, inserted.utf16.count <= EditCorrectionExtractor.maxTextLength,
-              safe(target), target.focusMatches(), let element = target.element,
-              let value = DictationTarget.attribute(element, kAXSelectedTextRangeAttribute),
+        func skip(_ reason: String) -> EditLearningField? {
+            debugLog("Edit learning: editor unavailable (\(reason), app=\(target.application.bundleIdentifier ?? "unknown"))")
+            return nil
+        }
+        guard !inserted.isEmpty, inserted.utf16.count <= EditCorrectionExtractor.maxTextLength else {
+            return skip("insertion outside tracking limits")
+        }
+        guard let role = safeRole(target) else { return skip("unavailable or protected field") }
+        guard target.focusMatches(), let element = target.element else { return skip("focus changed") }
+        guard role == kAXTextAreaRole || role == kAXTextFieldRole ||
+                (role == kAXGroupRole && isTextEditorGroup(element)) else {
+            return skip("unsupported editor role")
+        }
+        guard let value = DictationTarget.attribute(element, kAXSelectedTextRangeAttribute),
               CFGetTypeID(value) == AXValueGetTypeID(),
-              let count = count(target) else { return nil }
+              let count = count(target) else { return skip("no text count or selected range") }
         var selection = CFRange()
         guard AXValueGetValue(value as! AXValue, .cfRange, &selection),
               selection.location >= 0, selection.length >= 0,
               selection.length <= EditCorrectionExtractor.maxTextLength,
-              selection.location <= count, selection.length <= count - selection.location else { return nil }
+              selection.location <= count, selection.length <= count - selection.location else {
+            return skip("invalid selected range")
+        }
         let start = max(0, selection.location - 128)
         let end = min(count, selection.location + selection.length + 128)
         guard let text = read(target, range: CFRange(location: start, length: end - start)),
               let before = Range(NSRange(location: 0, length: selection.location - start), in: text),
               let after = Range(NSRange(location: selection.location - start + selection.length,
-                  length: end - selection.location - selection.length), in: text) else { return nil }
+                  length: end - selection.location - selection.length), in: text) else {
+            return skip("cannot read the surrounding text range")
+        }
         return EditLearningField(target: target, inserted: inserted, prefix: String(text[before]),
-            suffix: String(text[after]), start: start, outsideLength: count - (end - start))
+            suffix: String(text[after]), start: start, outsideLength: count - (end - start), role: role)
     }
 
     func snapshot() -> EditLearningSession.Reading {
-        guard Self.safe(target) else { return .unsafe }
+        guard Self.safeRole(target) == role else { return .unsafe }
         guard target.focusMatches() else { return .focusLost }
         guard let count = Self.count(target) else { return .failed }
         if count == 0 { return .cleared }
@@ -48,20 +66,33 @@ final class EditLearningField: @unchecked Sendable {
         guard length >= 0, length <= 4096, start <= count, length <= count - start else { return .unsafe }
         guard let text = Self.read(target, range: CFRange(location: start, length: length)) else { return .failed }
         // Verify again after reading: no reading from a field that lost ownership.
-        guard Self.safe(target) else { return .unsafe }
+        guard Self.safeRole(target) == role else { return .unsafe }
         guard target.focusMatches() else { return .focusLost }
         return .text(text)
     }
 
-    private static func safe(_ target: DictationTarget) -> Bool {
+    private static func safeRole(_ target: DictationTarget) -> String? {
         let denied = ["1password", "bitwarden", "lastpass", "keychain", "keepass", "dashlane", "passwords"]
         let bundle = target.application.bundleIdentifier?.lowercased() ?? ""
         guard let element = target.element, AXIsProcessTrusted(), !IsSecureEventInputEnabled(), !target.application.isTerminated,
               !denied.contains(where: { bundle.contains($0) }),
               DictationTarget.attribute(element, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
-              (DictationTarget.attribute(element, "AXProtectedContent") as? Bool) != true,
-              let role = DictationTarget.attribute(element, kAXRoleAttribute) as? String else { return false }
-        return role == kAXTextAreaRole || role == kAXTextFieldRole
+              (DictationTarget.attribute(element, "AXProtectedContent") as? Bool) != true else { return nil }
+        return DictationTarget.attribute(element, kAXRoleAttribute) as? String
+    }
+
+    private static func isTextEditorGroup(_ element: AXUIElement) -> Bool {
+        // Web composers can expose text APIs through an AXGroup. Require an
+        // editing affordance and a bounded range API even when the field is empty.
+        var parameterized: CFArray?
+        guard AXUIElementCopyParameterizedAttributeNames(element, &parameterized) == .success,
+              (parameterized as? [String])?.contains(kAXStringForRangeParameterizedAttribute) == true else { return false }
+        var settable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable) == .success,
+           settable.boolValue { return true }
+        var attributes: CFArray?
+        return AXUIElementCopyAttributeNames(element, &attributes) == .success &&
+            (attributes as? [String])?.contains(kAXPlaceholderValueAttribute) == true
     }
     private static func count(_ target: DictationTarget) -> Int? {
         guard let element = target.element else { return nil }
@@ -69,6 +100,7 @@ final class EditLearningField: @unchecked Sendable {
     }
     private static func read(_ target: DictationTarget, range: CFRange) -> String? {
         guard let element = target.element, range.length <= 4096 else { return nil }
+        if range.length == 0 { return "" }
         var range = range
         guard let value = AXValueCreate(.cfRange, &range) else { return nil }
         var result: CFTypeRef?
@@ -96,6 +128,7 @@ final class EditLearningTracker {
     func start(_ field: EditLearningField) {
         settle()
         guard settings.automaticEditLearningEnabled else { return }
+        debugLog("Edit learning: tracking insertion (app=\(field.target.application.bundleIdentifier ?? "unknown"))")
         let id = UUID()
         token = id
         session = EditLearningSession(inserted: field.inserted, prefix: field.prefix,
@@ -111,6 +144,7 @@ final class EditLearningTracker {
                 let outcome = session.observe(reading, now: ProcessInfo.processInfo.systemUptime)
                 self.session = session
                 if case .finished(let pairs) = outcome {
+                    self.logFinish(session, pairs: pairs, reason: reading.endReason)
                     self.stopObserving()
                     self.propose(pairs)
                     return
@@ -121,9 +155,12 @@ final class EditLearningTracker {
     }
 
     func settle() {
-        let outcome = session?.finish()
+        let previousSession = session
         stopObserving()
-        if case .finished(let pairs) = outcome { propose(pairs) }
+        if let previousSession, case .finished(let pairs) = previousSession.finish() {
+            logFinish(previousSession, pairs: pairs, reason: "settled")
+            propose(pairs)
+        }
     }
 
     func abandon() {
@@ -137,10 +174,17 @@ final class EditLearningTracker {
         token = nil; session = nil; task?.cancel(); task = nil
     }
 
+    private func logFinish(_ session: EditLearningSession, pairs: [LearnedWordPair], reason: String) {
+        debugLog("Edit learning: observation ended (\(reason), pasteVerified=\(session.baselineSeen), edited=\(session.hasEdits), candidates=\(pairs.count))")
+    }
+
     private func propose(_ pairs: [LearnedWordPair]) {
-        guard settings.automaticEditLearningEnabled else { return }
+        guard settings.automaticEditLearningEnabled, !pairs.isEmpty else { return }
         let candidates = store.eligiblePairs(pairs, manualRules: settings.correctionPairs)
-        guard !candidates.isEmpty else { return }
+        guard !candidates.isEmpty else {
+            debugLog("Edit learning: all candidates already covered by saved or manual rules")
+            return
+        }
         batchesAwaitingValidation.append(candidates)
         guard validationTask == nil else { return }
         validationTask = Task(priority: .utility) { [weak self] in
@@ -210,6 +254,7 @@ final class EditLearningNoticeController {
         }
         self.panel = panel
         panel.orderFrontRegardless()
+        debugLog("Edit learning: showed confirmation for \(proposal.pairs.count) candidate(s)")
         dismissTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             self?.resolve(proposal.id)

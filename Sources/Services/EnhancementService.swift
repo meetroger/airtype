@@ -192,10 +192,19 @@ class EnhancementService {
         let primary = try? modelConnection()
         let backup = try? backupModelConnection()
         let destinations = [primary, backup].compactMap { $0 }
+        guard !destinations.isEmpty else {
+            debugLog("Edit learning: no configured model")
+            return []
+        }
         for (index, connection) in destinations.enumerated() {
             guard !Task.isCancelled else { return [] }
-            guard connection.isLoopback || settings.allowCloudContext else { continue }
             if index > 0, connection.matchesDestination(of: primary) { continue }
+            guard connection.isLoopback || settings.allowCloudContext else {
+                debugLog("Edit learning: skipped model because remote editor access is off")
+                continue
+            }
+            let destination = connection.isLoopback ? "local" : "remote"
+            debugLog("Edit learning: checking \(pairs.count) candidate(s) with a \(destination) model")
             let body = ChatCompletionRequest(
                 model: connection.model,
                 messages: [
@@ -216,10 +225,18 @@ class EnhancementService {
                 guard !Task.isCancelled, connection.isLoopback || settings.allowCloudContext else { return [] }
                 if let answer, let decisions = try? JSONDecoder().decode([Bool].self, from: Data(answer.utf8)),
                    decisions.count == pairs.count {
-                    return zip(pairs, decisions).compactMap { $0.1 ? $0.0 : nil }
+                    let accepted = zip(pairs, decisions).compactMap { $0.1 ? $0.0 : nil }
+                    debugLog("Edit learning: model accepted \(accepted.count) of \(pairs.count) candidate(s)")
+                    return accepted
                 }
+                debugLog("Edit learning: model returned missing or invalid verdicts")
+            } catch EnhancementError.httpError(let status) {
+                debugLog("Edit learning: model request failed (HTTP \(status))")
+            } catch EnhancementError.firstTextTimeout, EnhancementError.networkTimeout {
+                debugLog("Edit learning: model request timed out")
             } catch {
                 if Task.isCancelled { return [] }
+                debugLog("Edit learning: model request failed")
             }
         }
         return []

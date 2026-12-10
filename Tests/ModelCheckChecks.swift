@@ -181,7 +181,8 @@ class MockProtocol: URLProtocol {
   let service = EnhancementService(settings: settings)
   let candidates = [LearnedWordPair(from: "杰森", to: "JSON"), LearnedWordPair(from: "下周", to: "明天")]
   let initialBody = MockProtocol.body
-  defer { MockProtocol.body = initialBody; MockProtocol.status = 200 }
+  modelLogs.removeAll()
+  defer { MockProtocol.body = initialBody; MockProtocol.status = 200; modelLogs.removeAll() }
   func respond(_ content: String) {
    let data = try! JSONSerialization.data(withJSONObject: ["choices": [["message": ["role": "assistant", "content": content]]]])
    MockProtocol.body = String(decoding: data, as: UTF8.self)
@@ -209,7 +210,12 @@ class MockProtocol: URLProtocol {
   }
   MockProtocol.status = 503
   let failed = await service.validateEditCorrections(candidates)
-  precondition(failed.isEmpty && modelLogs.isEmpty)
+  precondition(failed.isEmpty && modelLogs.contains { $0.contains("HTTP 503") })
+  precondition(modelLogs.contains { $0.contains("model accepted 1 of 2") })
+  precondition(modelLogs.contains { $0.contains("invalid verdicts") })
+  precondition(modelLogs.allSatisfy { line in
+   candidates.allSatisfy { !line.contains($0.from) && !line.contains($0.to) }
+  })
   settings.backupLLMProvider = .custom
   settings.backupLLMBaseURL = "https://backup.invalid/v1"
   settings.backupLLMModel = "edit-backup"
