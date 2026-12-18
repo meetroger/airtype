@@ -176,6 +176,33 @@ class StreamingAudioCapture {
         }
     }
 
+    /// The original mono 16 kHz PCM for speculative ANE encoding of the first model segment.
+    func anePrefix(after byteCount: Int) async -> Data? {
+        await withCheckedContinuation { continuation in
+            recordingQueue.async { [weak self] in
+                guard let self, let source = self.recordingURL else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let count = Int(min(self.recordedByteCount, 30 * 32_000))
+                guard count >= 32_000, count - byteCount >= 3_200 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let data: Data?
+                do {
+                    let input = try FileHandle(forReadingFrom: source)
+                    defer { try? input.close() }
+                    try input.seek(toOffset: 44)
+                    data = try input.read(upToCount: count)
+                } catch {
+                    data = nil
+                }
+                continuation.resume(returning: data?.count == count ? data : nil)
+            }
+        }
+    }
+
     /// A bounded WAV snapshot once another second of audio has arrived.
     func previewSnapshot(after byteOffset: UInt64) async -> (url: URL, endByteOffset: UInt64)? {
         await withCheckedContinuation { continuation in

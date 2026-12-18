@@ -513,6 +513,8 @@ class AppState: ObservableObject {
     private var preconnectedStreamingService: DoubaoStreamingService?
     private var preconnectTask: Task<Void, Never>?
     private var processingTask: Task<Void, Never>?
+    private var aneEncodingTask: Task<Void, Never>?
+    private var aneRecordingID: UUID?
     private var localASRPrewarmRequest: (id: UUID, task: Task<Void, Never>)?
     private var localLLMPrewarmRequest: (
         operation: EnhancementService.ProcessingTask,
@@ -938,6 +940,7 @@ class AppState: ObservableObject {
 
             startLocalDraftsIfNeeded()
             prewarmLocalASRIfNeeded()
+            startANEEncodingIfNeeded()
             prewarmLocalLLMIfNeeded(for: recordingMode ?? mode)
             floatingWindowManager.show(with: self)
         } catch {
@@ -1034,6 +1037,45 @@ class AppState: ObservableObject {
             throw error
         }
         debugLog("Streaming audio capture started")
+    }
+
+    private func startANEEncodingIfNeeded() {
+        guard #available(macOS 15, *), settings.transcriptionProvider == .localMLX,
+              settings.localASRBackend == .ane, ANEModelBundle.supported, ANEModelBundle.installed else { return }
+        let id = deliverySession
+        aneRecordingID = id
+        aneEncodingTask = Task { [weak self] in
+            do {
+                // A load already in progress can be used after the hotkey is released.
+                try await Task { try await QwenANERunner.shared.prepare() }.value
+                var lastByteCount = 0
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(100))
+                    guard let self, self.aneRecordingID == id, self.isRecording else { return }
+                    guard let pcm = await self.audioRecorder.anePrefix(after: lastByteCount) else { continue }
+                    try Task.checkCancellation()
+                    lastByteCount = pcm.count
+                    try await QwenANERunner.shared.encodeDuringRecording(pcm, recordingID: id)
+                    if lastByteCount == 30 * 32_000 { return }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                debugLog("ANE recording preparation failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @discardableResult
+    private func finishANEEncoding(keepCache: Bool = false) -> UUID? {
+        aneEncodingTask?.cancel()
+        aneEncodingTask = nil
+        let id = aneRecordingID
+        aneRecordingID = nil
+        if !keepCache, let id, #available(macOS 15, *) {
+            Task { await QwenANERunner.shared.discardEncoding(for: id) }
+        }
+        return id
     }
 
     private func prewarmLocalASRIfNeeded() {
@@ -1227,10 +1269,18 @@ class AppState: ObservableObject {
         }
         let mode = recordingMode ?? .transcribe
         let session = deliverySession
+        let stoppedAt = ContinuousClock.now
+        let useANE = settings.transcriptionProvider == .localMLX && settings.localASRBackend == .ane
+        let recordingID = finishANEEncoding(keepCache: useANE)
+        var aneAudioURL: URL?
         stopLocalDrafts()
         finishLocalASRPrewarm()
 
         defer {
+            if let aneAudioURL { try? FileManager.default.removeItem(at: aneAudioURL) }
+            if let recordingID, #available(macOS 15, *) {
+                Task { await QwenANERunner.shared.discardEncoding(for: recordingID) }
+            }
             if session == deliverySession {
                 if !partialModelText.isEmpty { partialModelText = "" }
                 if activeFallbackModel != nil { activeFallbackModel = nil }
@@ -1251,7 +1301,10 @@ class AppState: ObservableObject {
 
         let audioURL: URL
         do {
-            let completedURL = try await audioRecorder.stopRecording()
+            let completedURL = try await audioRecorder.stopRecording(keepWAV: useANE)
+            if useANE {
+                aneAudioURL = completedURL?.deletingPathExtension().appendingPathExtension("wav")
+            }
             guard session == deliverySession, !Task.isCancelled else { return }
             guard let completedURL else {
                 debugLog("No audio URL returned")
@@ -1371,9 +1424,10 @@ class AppState: ObservableObject {
                         try Task.checkCancellation()
                         processingStage = "Transcribing with Neural Engine…"
                     }
-                    rawTranscription = try await QwenANEAdapter().transcribe(
-                        audioURL: audioURL, language: language, computeMode: settings.localMLXComputeMode
+                    rawTranscription = try await QwenANEAdapter(recordingID: recordingID).transcribe(
+                        audioURL: aneAudioURL ?? audioURL, language: language, computeMode: settings.localMLXComputeMode
                     )
+                    debugLog("ANE stop to raw transcript: \(stoppedAt.duration(to: .now))")
                 } else {
                     rawTranscription = try await mlxTranscriptionService.transcribe(
                         audioURL: audioURL,
@@ -1464,6 +1518,7 @@ class AppState: ObservableObject {
     fileprivate func stopBackgroundTasks() {
         primaryLLMHealthTask?.cancel()
         cancelLocalLLMPrewarm()
+        finishANEEncoding()
         stopLocalDrafts()
         dictationAudioSession = nil
         systemAudioMuter.restore(fadeIn: false)
@@ -1823,6 +1878,7 @@ class AppState: ObservableObject {
         dictationTarget = nil
         cursorContextTask?.cancel()
         cursorContextTask = nil
+        finishANEEncoding()
         stopLocalDrafts()
         finishLocalASRPrewarm()
         cancelLocalLLMPrewarm()
@@ -1861,6 +1917,7 @@ class AppState: ObservableObject {
         cursorContextTask?.cancel()
         cursorContextTask = nil
         debugLog("Cancelling processing/enhancement")
+        finishANEEncoding()
         stopLocalDrafts()
         finishLocalASRPrewarm()
         cancelLocalLLMPrewarm()

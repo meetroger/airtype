@@ -4,6 +4,8 @@ import CoreML
 import Foundation
 
 struct QwenANEAdapter: LocalASRAdapter {
+    var recordingID: UUID? = nil
+
     func transcribe(
         audioURL: URL,
         language: LocalMLXLanguage,
@@ -12,7 +14,7 @@ struct QwenANEAdapter: LocalASRAdapter {
         guard ANEModelBundle.supported, #available(macOS 15, *) else {
             throw ANEError.message(ANEModelBundle.unavailableMessage)
         }
-        return try await QwenANERunner.shared.transcribe(audioURL, language: language)
+        return try await QwenANERunner.shared.transcribe(audioURL, language: language, recordingID: recordingID)
     }
 }
 
@@ -21,6 +23,9 @@ actor QwenANERunner {
     static let shared = QwenANERunner()
     private var runtime: QwenANERuntime?
     private var loadedManifest: Date?
+    private var cachedRecording: UUID?
+    private var encoding = QwenANEEncodingCache()
+    private var encodedSamples = 0
 
     func isLoaded() -> Bool {
         runtime != nil && loadedManifest == Self.manifestDate
@@ -34,6 +39,41 @@ actor QwenANERunner {
     func unload() {
         runtime = nil
         loadedManifest = nil
+        if let cachedRecording { discardEncoding(for: cachedRecording) }
+    }
+
+    func discardEncoding(for id: UUID) {
+        guard cachedRecording == id else { return }
+        cachedRecording = nil
+        encoding = QwenANEEncodingCache()
+        encodedSamples = 0
+    }
+
+    func encodeDuringRecording(_ pcm: Data, recordingID: UUID) throws {
+        try Task.checkCancellation()
+        guard let runtime, isLoaded() else { return }
+        if cachedRecording != recordingID {
+            if let cachedRecording { discardEncoding(for: cachedRecording) }
+            cachedRecording = recordingID
+        }
+        let samples = pcm.withUnsafeBytes { bytes in
+            bytes.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32_768 }
+        }
+        let pause = 8_000
+        let threshold: Float = 0.01 // -40 dBFS RMS in each 50 ms block.
+        let quietTail = samples.suffix(pause)
+        let quiet = (0..<10).allSatisfy { block in
+            let start = quietTail.startIndex + block * 800
+            let energy = quietTail[start..<(start + 800)].reduce(Float.zero) { $0 + $1 * $1 }
+            return energy < threshold * threshold * 800
+        }
+        let speechEnd = samples.count - pause
+        guard quiet, speechEnd - encodedSamples >= 8_000,
+              samples[encodedSamples..<speechEnd].contains(where: { abs($0) > 0.015 }) else { return }
+        let start = ContinuousClock.now
+        _ = try runtime.encode(Array(samples.prefix(speechEnd)), cache: &encoding)
+        encodedSamples = speechEnd
+        debugLog("ANE recording prefix encoded: samples=\(speechEnd), elapsed=\(start.duration(to: .now))")
     }
 
     func prepare() throws {
@@ -57,16 +97,37 @@ actor QwenANERunner {
         }
     }
 
-    func transcribe(_ url: URL, language: LocalMLXLanguage) throws -> String {
+    func transcribe(_ url: URL, language: LocalMLXLanguage, recordingID: UUID?) throws -> String {
+        defer {
+            if let recordingID { discardEncoding(for: recordingID) }
+        }
         try prepare()
         try Task.checkCancellation()
         guard let runtime else { throw ANEError.message(ANEModelBundle.missingMessage) }
         let start = ContinuousClock.now
-        let text = try runtime.transcribe(url, language: language)
+        var cache = cachedRecording == recordingID ? encoding : QwenANEEncodingCache()
+        let text = try runtime.transcribe(url, language: language, cache: &cache)
         try Task.checkCancellation()
         debugLog("ANE transcription completed in \(start.duration(to: .now))")
         return text
     }
+}
+
+private struct QwenANEEncodingCache {
+    struct Frontend {
+        let input: [Float]
+        let output: [[Float16]]
+    }
+
+    struct Encoder {
+        let input: [[Float16]]
+        let output: [[Float16]]
+    }
+
+    var frontend: [Int: Frontend] = [:]
+    var encoder: [Int: Encoder] = [:]
+    var frontendHits = 0
+    var encoderHits = 0
 }
 
 // Offline inference for the general LUT8 export from std_qwen3asr_ane b7e3906.
@@ -125,7 +186,7 @@ private final class QwenANERuntime {
         }
     }
 
-    func transcribe(_ url: URL, language: LocalMLXLanguage) throws -> String {
+    func transcribe(_ url: URL, language: LocalMLXLanguage, cache: inout QwenANEEncodingCache) throws -> String {
         let samples = try readAudio(url)
         var segments: [String] = []
         var start = 0
@@ -134,7 +195,15 @@ private final class QwenANERuntime {
             let limit = min(start + Self.audioLimit, samples.count)
             // Prefer a low-energy cut during the last five seconds of a full chunk.
             let end = limit == samples.count ? limit : quietBoundary(samples, near: limit)
-            let text = try transcribeChunk(Array(samples[start..<end]), language: language)
+            if start > 0 { cache = QwenANEEncodingCache() }
+            cache.frontendHits = 0
+            cache.encoderHits = 0
+            let encodingStart = ContinuousClock.now
+            let audio = try encode(Array(samples[start..<end]), cache: &cache)
+            let decodingStart = ContinuousClock.now
+            debugLog("ANE audio encoding: \(encodingStart.duration(to: decodingStart)), frontend hits=\(cache.frontendHits), encoder hits=\(cache.encoderHits)")
+            let text = try transcribeChunk(audio, language: language)
+            debugLog("ANE text decoding: \(decodingStart.duration(to: .now))")
             if !text.isEmpty { segments.append(text) }
             start = end
         }
@@ -215,7 +284,7 @@ private final class QwenANERuntime {
         return (values, frames)
     }
 
-    private func encode(_ samples: [Float]) throws -> [[Float16]] {
+    func encode(_ samples: [Float], cache: inout QwenANEEncodingCache) throws -> [[Float16]] {
         let (values, frames) = mel(samples)
         let masks = try [50, 25].enumerated().map { index, width in
             let factor = 1 << (index + 1)
@@ -225,34 +294,55 @@ private final class QwenANERuntime {
         var frontendRows: [[Float16]] = []
         for start in stride(from: 0, to: frames, by: 100) {
             let count = min(100, frames - start)
+            try Task.checkCancellation()
+            // Compare normalized features, which include the utterance-wide peak and
+            // the right-edge STFT padding. Partial chunks also change the masks.
+            let features = Array(values[(start * 128)..<((start + count) * 128)])
+            if count == 100, let hit = cache.frontend[start], hit.input == features {
+                frontendRows += hit.output
+                cache.frontendHits += 1
+                continue
+            }
             let input = try tensor([1, 1, 128, 100], type: .float32) { index in
                 let time = index % 100
-                return time < count ? values[(start + time) * 128 + index / 100] : 0
+                return time < count ? features[time * 128 + index / 100] : 0
             }
             let result = try prediction(frontend, [
                 "mel_features": input, "conv1_mask": masks[0], "conv2_mask": masks[1]
             ])
             let output = try array(result, "chunk_embeddings", shape: [1, 1024, 1, 13])
-            frontendRows += rows(output, valid: (count + 7) / 8)
+            let resultRows = rows(output, valid: (count + 7) / 8)
+            if count == 100 {
+                cache.frontend[start] = .init(input: features, output: resultRows)
+            }
+            frontendRows += resultRows
         }
 
         var audioRows: [[Float16]] = []
         for start in stride(from: 0, to: frontendRows.count, by: 104) {
             let count = min(104, frontendRows.count - start)
+            try Task.checkCancellation()
+            let inputRows = Array(frontendRows[start..<(start + count)])
+            if let hit = cache.encoder[start], hit.input == inputRows {
+                audioRows += hit.output
+                cache.encoderHits += 1
+                continue
+            }
             let input = try tensor([1, 1024, 1, 104], type: .float32) { index in
                 let time = index % 104
-                return time < count ? Float(frontendRows[start + time][index / 104]) : 0
+                return time < count ? Float(inputRows[time][index / 104]) : 0
             }
             let mask = try tensor([1, 104, 1, 1], type: .float32) { $0 < count ? 0 : -10_000 }
             let result = try prediction(encoder, ["hidden_states": input, "key_mask": mask])
             let output = try array(result, "audio_embeddings", shape: [1, Self.channels, 1, 104])
-            audioRows += rows(output, valid: count)
+            let resultRows = rows(output, valid: count)
+            cache.encoder[start] = .init(input: inputRows, output: resultRows)
+            audioRows += resultRows
         }
         return audioRows
     }
 
-    private func transcribeChunk(_ samples: [Float], language: LocalMLXLanguage) throws -> String {
-        let audio = try encode(samples)
+    private func transcribeChunk(_ audio: [[Float16]], language: LocalMLXLanguage) throws -> String {
         // Pretokenized fixed portions of the pinned tokenizer's chat template.
         let prefix = [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
         var suffix = [151670, 151645, 198, 151644, 77091, 198]

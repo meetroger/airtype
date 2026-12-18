@@ -232,17 +232,21 @@ class AudioRecorder: NSObject, ObservableObject {
         await audioCapture?.previewSnapshot(after: byteOffset)
     }
 
-    func stopRecording() async throws -> URL? {
+    func anePrefix(after byteCount: Int) async -> Data? {
+        await audioCapture?.anePrefix(after: byteCount)
+    }
+
+    func stopRecording(keepWAV: Bool = false) async throws -> URL? {
         let wavURL = audioCapture?.stop()
         audioCapture = nil
         endCaptureMonitoring()
         guard let wavURL else { return nil }
-        return try await finalizeRecording(wavURL: wavURL)
+        return try await finalizeRecording(wavURL: wavURL, keepWAV: keepWAV)
     }
 
-    func finalizeRecording(wavURL: URL) async throws -> URL {
+    func finalizeRecording(wavURL: URL, keepWAV: Bool = false) async throws -> URL {
         do {
-            return try await convertToM4A(wavURL: wavURL)
+            return try await convertToM4A(wavURL: wavURL, keepWAV: keepWAV)
         } catch let error as RecordingError {
             throw error
         } catch {
@@ -251,7 +255,7 @@ class AudioRecorder: NSObject, ObservableObject {
         }
     }
 
-    private func convertToM4A(wavURL: URL) async throws -> URL {
+    private func convertToM4A(wavURL: URL, keepWAV: Bool) async throws -> URL {
         let m4aURL = wavURL.deletingPathExtension().appendingPathExtension("m4a")
         try? FileManager.default.removeItem(at: m4aURL)
 
@@ -278,10 +282,12 @@ class AudioRecorder: NSObject, ObservableObject {
             )
         }
 
-        do {
-            try FileManager.default.removeItem(at: wavURL)
-        } catch {
-            debugLog("M4A was created, but the temporary WAV could not be removed: \(error.localizedDescription)")
+        if !keepWAV {
+            do {
+                try FileManager.default.removeItem(at: wavURL)
+            } catch {
+                debugLog("M4A was created, but the temporary WAV could not be removed: \(error.localizedDescription)")
+            }
         }
         debugLog("Converted microphone recording to M4A: \(m4aURL.path)")
         return m4aURL
