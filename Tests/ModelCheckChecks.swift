@@ -37,18 +37,23 @@ class MockProtocol: URLProtocol {
  static var modelsWithoutText: Set<String> = []
  static var healthRequests: [URLRequest] = []
  static var healthStatuses: [String: Int] = [:]
+ static var healthServerHeader: String?
+ static var prewarmDelayMilliseconds = 0
+ static var completedPrewarms = 0
  static var modelsSupportingTransientContext: Set<String> = []
  static var transientStreamParts: (first: Data, last: Data)?
  static var streamParts: (first: Data, last: Data)?
  override class func canInit(with request: URLRequest) -> Bool { true }
  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
  override func startLoading() {
-  if request.httpMethod == "GET", let url = request.url, let status = Self.healthStatuses[url.path] {
+  if request.httpMethod == "GET", let url = request.url, ["/ready", "/health"].contains(url.path) {
+   let status = Self.healthStatuses[url.path, default: 404]
    Self.healthRequests.append(request)
    if status == 0 {
     client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
    } else {
-    let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+    let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                                   headerFields: Self.healthServerHeader.map { ["Server": $0] })!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocolDidFinishLoading(self)
    }
@@ -86,7 +91,27 @@ class MockProtocol: URLProtocol {
   let body = try! JSONDecoder().decode(ChatCompletionRequest.self, from: data)
   Self.requests.append(body)
   Self.destinations.append((request.url?.host, request.value(forHTTPHeaderField: "Authorization")))
-  if Self.modelsWithoutText.contains(body.model) {
+  let probeMarker = body.transientContext.flatMap {
+   try? JSONDecoder().decode([String: String].self, from: Data($0.utf8))
+  }?["transcript"]
+  if body.maxCompletionTokens == 1, Self.prewarmDelayMilliseconds > 0 {
+   let streamsProgress = body.returnProgress == true
+   let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                  headerFields: ["Content-Type": streamsProgress ? "text/event-stream" : "application/json"])!
+   client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+   if streamsProgress {
+    let progress = "data: {\"prompt_progress\":{\"total\":2100,\"cache\":0,\"processed\":0}}\n\n"
+    client?.urlProtocol(self, didLoad: Data(progress.utf8))
+   }
+   DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(Self.prewarmDelayMilliseconds)) {
+    Self.completedPrewarms += 1
+    let response = streamsProgress ? "data: [DONE]\n\n" : Self.body
+    self.client?.urlProtocol(self, didLoad: Data(response.utf8))
+    self.client?.urlProtocolDidFinishLoading(self)
+   }
+   return
+  }
+  if Self.modelsWithoutText.contains(body.model), probeMarker?.hasPrefix("AirType-") != true {
    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
                                   headerFields: ["Content-Type": "text/event-stream"])!
    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -119,9 +144,7 @@ class MockProtocol: URLProtocol {
    client?.urlProtocolDidFinishLoading(self)
    return
   }
-  if let transient = body.transientContext,
-     let payload = try? JSONDecoder().decode([String: String].self, from: Data(transient.utf8)),
-     let marker = payload["transcript"], marker.hasPrefix("AirType-") {
+  if let marker = probeMarker, marker.hasPrefix("AirType-") {
    let content = Self.modelsSupportingTransientContext.contains(body.model) ? marker : "I am ready. Please provide the transcript JSON."
    let response = try! JSONSerialization.data(withJSONObject: ["choices": [["message": ["role": "assistant", "content": content]]]])
    client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
@@ -173,6 +196,8 @@ class MockProtocol: URLProtocol {
   try await checkCrossProviderBackup(settings: settings, service: service)
   try await checkFirstTextTimeout()
   try await checkPrimaryHealth()
+  try await checkColdStartDeadline()
+  try await checkPrewarmHandoff()
  }
 
  @MainActor
@@ -288,10 +313,10 @@ class MockProtocol: URLProtocol {
   let service = EnhancementService(settings: settings)
 
   // A backend that explicitly reports unready or refuses the connection is skipped.
-  for status in [503, 0] {
+  for (status, prefetch) in [(500, false), (503, true), (0, true)] {
    MockProtocol.healthStatuses = ["/ready": status]
    MockProtocol.healthRequests.removeAll()
-   await service.refreshPrimaryHealth()
+   if prefetch { await service.refreshPrimaryHealth() }
    MockProtocol.requests.removeAll()
    let result = try await service.enhance(text: "测试主模型不可用。")
    precondition(!result.isEmpty && MockProtocol.requests.map(\.model) == ["health-backup"])
@@ -303,6 +328,7 @@ class MockProtocol: URLProtocol {
 
   // A different model at the same address and backends without health routes still get real requests.
   settings.currentEnhancementModel = "another-model"
+  MockProtocol.healthStatuses = ["/ready": 200]
   MockProtocol.requests.removeAll()
   _ = try await service.enhance(text: "测试同地址的新模型。")
   precondition(MockProtocol.requests.last?.model == "another-model")
@@ -319,6 +345,131 @@ class MockProtocol: URLProtocol {
   }
   MockProtocol.healthStatuses = [:]
   print("Primary health tests passed: unready, transport failure, endpoint compatibility, recovery, and model changes.")
+ }
+
+ @MainActor
+ static func checkColdStartDeadline() async throws {
+  let settings = Settings()
+  settings.enhancementEnabled = true
+  settings.enhancementProvider = .custom
+  settings.currentEnhancementBaseURL = "http://192.168.5.108:8080/v1"
+  settings.currentEnhancementModel = "cold-primary"
+  settings.backupLLMProvider = .custom
+  settings.backupLLMBaseURL = "https://backup.invalid/v1"
+  settings.backupLLMModel = "cold-backup"
+  let warmTimeout: Duration = .milliseconds(300)
+  let coldTimeout: Duration = .seconds(2)
+  let service = EnhancementService(settings: settings, firstTextTimeout: warmTimeout, coldStartFirstTextTimeout: coldTimeout)
+  let clock = ContinuousClock()
+  defer { MockProtocol.healthStatuses = [:] }
+
+  func expectSlowPrimaryResponse() async throws {
+   let first = ": heartbeat\n\n"
+   let last = "data: {\"choices\":[{\"delta\":{\"content\":\"冷启动完成。\"}}]}\n\ndata: [DONE]\n\n"
+   MockProtocol.streamParts = (Data(first.utf8), Data(last.utf8))
+   defer { MockProtocol.streamParts = nil }
+   let start = clock.now
+   let result = try await service.enhance(text: "测试冷启动。", onFallback: { _ in
+    fatalError("The confirmed-ready primary should have time for its first response")
+   })
+   precondition(result == "冷启动完成。" && start.duration(to: clock.now) > warmTimeout)
+  }
+
+  func expectFallback(after expectedTimeout: Duration, before upperBound: Duration) async throws {
+   MockProtocol.modelsWithoutText = [settings.currentEnhancementModel]
+   defer { MockProtocol.modelsWithoutText = [] }
+   let start = clock.now
+   var elapsed: Duration?
+   _ = try await service.enhance(text: "测试无正文的请求。", onFallback: { model in
+    precondition(model.model == "cold-backup")
+    elapsed = start.duration(to: clock.now)
+   })
+   precondition(elapsed.map { $0 >= expectedTimeout && $0 < upperBound } == true,
+                "Expected fallback for \(settings.currentEnhancementModel) at \(expectedTimeout)..<\(upperBound), got \(String(describing: elapsed))")
+  }
+
+  MockProtocol.healthStatuses = ["/ready": 200]
+  MockProtocol.healthRequests.removeAll()
+  try await expectSlowPrimaryResponse()
+  precondition(MockProtocol.healthRequests.map { $0.url?.path } == ["/ready"])
+  await service.refreshPrimaryHealth()
+  try await expectFallback(after: warmTimeout, before: coldTimeout)
+
+  MockProtocol.healthStatuses = ["/ready": 503]
+  await service.refreshPrimaryHealth()
+  MockProtocol.requests.removeAll()
+  _ = try await service.enhance(text: "模型重启。")
+  precondition(MockProtocol.requests.map(\.model) == ["cold-backup"])
+
+  MockProtocol.healthStatuses = ["/ready": 200]
+  await service.refreshPrimaryHealth()
+  try await expectSlowPrimaryResponse()
+
+  settings.currentEnhancementModel = "another-cold-primary"
+  try await expectFallback(after: coldTimeout, before: .seconds(4))
+  await service.refreshPrimaryHealth()
+  try await expectFallback(after: warmTimeout, before: coldTimeout)
+
+  settings.currentEnhancementModel = "no-health-route-primary"
+  MockProtocol.healthStatuses = [:]
+  try await expectFallback(after: warmTimeout, before: coldTimeout)
+  print("Cold-start deadline tests passed: first request, steady state, recovery, model changes, and unsupported health routes.")
+ }
+
+ @MainActor
+ static func checkPrewarmHandoff() async throws {
+  let settings = Settings()
+  settings.enhancementEnabled = true
+  settings.enhancementProvider = .custom
+  settings.currentEnhancementBaseURL = "http://192.168.5.108:8080/v1"
+  settings.currentEnhancementModel = "prewarm-primary"
+  settings.backupLLMProvider = .custom
+  settings.backupLLMBaseURL = "https://backup.invalid/v1"
+  settings.backupLLMModel = "prewarm-backup"
+  let timeout: Duration = .milliseconds(300)
+  let service = EnhancementService(settings: settings, firstTextTimeout: timeout, coldStartFirstTextTimeout: .milliseconds(400))
+  let operation = EnhancementService.ProcessingTask.enhancement(.prompt)
+  MockProtocol.healthStatuses = ["/ready": 200]
+  MockProtocol.healthServerHeader = "Splash/1.7.0"
+  MockProtocol.prewarmDelayMilliseconds = 650
+  MockProtocol.completedPrewarms = 0
+  defer {
+   MockProtocol.healthStatuses = [:]
+   MockProtocol.healthServerHeader = nil
+   MockProtocol.prewarmDelayMilliseconds = 0
+  }
+
+  MockProtocol.requests.removeAll()
+  let first = service.startPrewarm(for: operation, reusing: nil)
+  precondition(first != nil)
+  _ = try await service.enhance(text: "短录音马上结束。", scene: .prompt, prewarm: first, onFallback: { _ in
+   fatalError("The foreground request should reuse the running prewarm")
+  })
+  precondition(MockProtocol.completedPrewarms == 1)
+  precondition(MockProtocol.requests.map(\.maxCompletionTokens) == [96, 1, 2048])
+  precondition(MockProtocol.requests.map(\.returnProgress) == [nil, true, nil])
+
+  MockProtocol.requests.removeAll()
+  MockProtocol.prewarmDelayMilliseconds = 900
+  let second = service.startPrewarm(for: operation, reusing: first)
+  precondition(second != nil && second !== first)
+  let clock = ContinuousClock()
+  let start = clock.now
+  var fallbackAfter: Duration?
+  _ = try await service.enhance(text: "这次预热比正式请求的等待时间长。", scene: .prompt, prewarm: second, onFallback: { _ in
+   fallbackAfter = start.duration(to: clock.now)
+  })
+  precondition(fallbackAfter.map { $0 >= timeout && $0 < .milliseconds(900) } == true)
+  precondition(MockProtocol.requests.map(\.model) == ["prewarm-primary", "prewarm-backup"])
+  precondition(service.startPrewarm(for: operation, reusing: second) === second)
+
+  try await Task.sleep(for: .milliseconds(950))
+  precondition(MockProtocol.completedPrewarms == 2)
+  _ = try await service.enhance(text: "下一次请求可以使用缓存。", scene: .prompt, prewarm: second, onFallback: { _ in
+   fatalError("The prewarm should survive the previous foreground timeout")
+  })
+  precondition(MockProtocol.requests.map(\.model) == ["prewarm-primary", "prewarm-backup", "prewarm-primary"])
+  print("Prewarm handoff tests passed: serialized submission, bounded fallback, and continued cache preparation.")
  }
 
  static func checkMLXVLMRequests(settings: Settings, service: EnhancementService) async throws {

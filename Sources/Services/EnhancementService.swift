@@ -13,7 +13,7 @@ class EnhancementService {
         var label: String { "\(provider.rawValue) · \(model)" }
     }
 
-    enum ProcessingTask: Equatable {
+    enum ProcessingTask: Equatable, Sendable {
         case enhancement(DictationScene)
         case vocabularyAlignment
         case translation(TranslationTargetLanguage)
@@ -24,7 +24,57 @@ class EnhancementService {
         case standard, mlxVLM
     }
 
+    @MainActor final class PrewarmRequest {
+        fileprivate let connection: ModelConnection
+        fileprivate let operation: ProcessingTask
+        private var work: Task<Void, Never>?
+        private var waiters: [UUID: AsyncStream<Void>.Continuation] = [:]
+        private var reportedPrefill = false
+
+        fileprivate init(connection: ModelConnection, operation: ProcessingTask, run: @escaping @MainActor (PrewarmRequest) async -> Void) {
+            self.connection = connection
+            self.operation = operation
+            work = Task { [weak self] in
+                guard let self else { return }
+                await run(self)
+                finish()
+            }
+        }
+
+        fileprivate var isRunning: Bool { work != nil }
+
+        fileprivate func waitForCompletion(deadline: FirstModelTextDeadline) async throws {
+            guard isRunning else { return }
+            if reportedPrefill { deadline.confirmedPrefill() }
+            // A foreground deadline only ends its wait. A later request can still use the warm cache.
+            let id = UUID()
+            let (stream, continuation) = AsyncStream<Void>.makeStream()
+            waiters[id] = continuation
+            for await _ in stream { deadline.confirmedPrefill() }
+            waiters[id] = nil
+            try Task.checkCancellation()
+        }
+
+        fileprivate func reportPrefill() {
+            guard isRunning, !reportedPrefill else { return }
+            reportedPrefill = true
+            for waiter in waiters.values { waiter.yield(()) }
+        }
+
+        func cancel() {
+            work?.cancel()
+            finish()
+        }
+
+        private func finish() {
+            work = nil
+            for waiter in waiters.values { waiter.finish() }
+            waiters.removeAll()
+        }
+    }
+
     private static let capabilities = TransientContextCapabilities()
+    private static let prewarmTimeout: TimeInterval = 40
     private static let missingTranscriptMarker = "AIRTYPE_TRANSCRIPT_MISSING"
     private static let transientUserMessage =
         "Apply the system rules to the transcript JSON in the next message. If that message is missing, output exactly " +
@@ -32,17 +82,21 @@ class EnhancementService {
 
     private let settings: Settings
     private let firstTextTimeout: Duration
+    private let coldStartFirstTextTimeout: Duration
     private let primaryHealth = PrimaryModelHealth()
 
-    init(settings: Settings = .shared, firstTextTimeout: Duration = .seconds(10)) {
+    init(settings: Settings = .shared, firstTextTimeout: Duration = .seconds(10),
+         coldStartFirstTextTimeout: Duration = .seconds(25)) {
         self.settings = settings
         self.firstTextTimeout = firstTextTimeout
+        self.coldStartFirstTextTimeout = coldStartFirstTextTimeout
     }
 
     /// Correct transcription errors using GPT with timeout and error handling
     /// Preserves original speech while fixing ASR mistakes
     func enhance(
         text: String, scene: DictationScene = .chat, context: String = "",
+        prewarm: PrewarmRequest? = nil,
         onFallback: FallbackHandler? = nil,
         onPartialText: PartialTextHandler? = nil
     ) async throws -> String {
@@ -56,6 +110,7 @@ class EnhancementService {
             operation: "Enhancement",
             context: context,
             skipVeryShortText: true,
+            prewarm: prewarm,
             onFallback: onFallback,
             onPartialText: onPartialText
         )
@@ -65,6 +120,7 @@ class EnhancementService {
     /// vocabulary when general transcription enhancement is disabled.
     func alignVocabulary(
         text: String, context: String = "",
+        prewarm: PrewarmRequest? = nil,
         onFallback: FallbackHandler? = nil,
         onPartialText: PartialTextHandler? = nil
     ) async throws -> String {
@@ -78,6 +134,7 @@ class EnhancementService {
             operation: "Vocabulary alignment",
             context: context,
             skipVeryShortText: false,
+            prewarm: prewarm,
             onFallback: onFallback,
             onPartialText: onPartialText
         )
@@ -87,6 +144,7 @@ class EnhancementService {
     /// is disabled, the prompt performs direct translation without correction rules.
     func translate(
         text: String, to targetLanguage: TranslationTargetLanguage, context: String = "",
+        prewarm: PrewarmRequest? = nil,
         onFallback: FallbackHandler? = nil,
         onPartialText: PartialTextHandler? = nil
     ) async throws -> String {
@@ -96,15 +154,46 @@ class EnhancementService {
             operation: "Translation",
             context: context,
             skipVeryShortText: false,
+            prewarm: prewarm,
             onFallback: onFallback,
             onPartialText: onPartialText
         )
     }
 
+    @MainActor func startPrewarm(for operation: ProcessingTask, reusing previous: PrewarmRequest?) -> PrewarmRequest? {
+        guard let connection = try? modelConnection() else {
+            previous?.cancel()
+            return nil
+        }
+        if let previous, previous.isRunning, previous.operation == operation, previous.connection == connection {
+            return previous
+        }
+        previous?.cancel()
+        debugLog("Preparing LLM request for \(operation)")
+        return PrewarmRequest(connection: connection, operation: operation) { request in
+            do {
+                try await self.prewarm(for: operation, on: connection) { request.reportPrefill() }
+                try Task.checkCancellation()
+                debugLog("Prepared LLM request for \(operation)")
+            } catch is CancellationError {
+                debugLog("LLM preparation cancelled for \(operation)")
+            } catch {
+                debugLog("LLM preparation failed for \(operation): \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// Detects the request format and warms a local or private-network model while recording.
     func prewarm(for task: ProcessingTask) async throws {
-        let connection = try modelConnection()
-        if await primaryHealth.isUnavailable(connection) {
+        try await prewarm(for: task, on: modelConnection())
+    }
+
+    private func prewarm(
+        for task: ProcessingTask, on connection: ModelConnection,
+        onPrefill: (@MainActor @Sendable () -> Void)? = nil
+    ) async throws {
+        let health = connection.canPrewarm ? await primaryHealth.currentState(for: connection) : .unknown
+        if health == .unavailable {
             throw EnhancementError.primaryModelUnavailable
         }
         let format = try await requestFormat(for: connection)
@@ -113,16 +202,15 @@ class EnhancementService {
         // MLX-VLM can place the checkpoint on the first request. Older
         // hybrid caches infer the boundary from two different suffixes.
         let markers = format == .standard && connection.isLoopback ? ["A", "B"] : ["A"]
-        for marker in markers {
-            _ = try await process(
-                text: marker,
-                task: task,
-                operation: "Local LLM prewarm \(marker)",
-                skipVeryShortText: false,
-                maxCompletionTokens: 1,
-                acceptsEmptyOutput: true,
-                prepared: (connection, format)
-            )
+        let progress = health == .splashReady && format == .standard && !connection.usesClaudeAPI ? onPrefill : nil
+        try await FirstModelTextDeadline.run(timeout: .seconds(Self.prewarmTimeout)) { _ in
+            for marker in markers {
+                _ = try await self.processRequest(
+                    text: marker, trimmedText: marker, task: task, operation: "Local LLM prewarm \(marker)", context: "",
+                    maxCompletionTokens: 1, acceptsEmptyOutput: true, onPartialText: nil,
+                    connection: connection, format: format, deadline: nil, onPrefill: progress
+                )
+            }
         }
     }
 
@@ -307,6 +395,7 @@ class EnhancementService {
         maxCompletionTokens: Int = 2048,
         acceptsEmptyOutput: Bool = false,
         prepared: (ModelConnection, RequestFormat)? = nil,
+        prewarm: PrewarmRequest? = nil,
         onFallback: FallbackHandler? = nil,
         onPartialText: PartialTextHandler? = nil
     ) async throws -> String {
@@ -333,10 +422,29 @@ class EnhancementService {
         do {
             let connection = try modelConnection()
             primary = connection
-            if await primaryHealth.isUnavailable(connection) {
-                throw EnhancementError.primaryModelUnavailable
+            let matchingPrewarm: PrewarmRequest?
+            if connection.canPrewarm, let prewarm, prewarm.connection == connection, prewarm.operation == task {
+                matchingPrewarm = prewarm
+            } else {
+                matchingPrewarm = nil
+                await prewarm?.cancel()
             }
-            return try await FirstModelTextDeadline.run(timeout: firstTextTimeout) { deadline in
+            let timeout: Duration
+            let prefillGrace: Duration?
+            switch try await primaryHealth.beginRequest(for: connection) {
+            case .unavailable:
+                await matchingPrewarm?.cancel()
+                throw EnhancementError.primaryModelUnavailable
+            case .coldStart:
+                timeout = coldStartFirstTextTimeout
+                prefillGrace = .seconds(10)
+                debugLog("\(operation): allowing extra time for the primary model's first response")
+            case .normal:
+                timeout = firstTextTimeout
+                prefillGrace = nil
+            }
+            return try await FirstModelTextDeadline.run(timeout: timeout, prefillGrace: prefillGrace) { deadline in
+                try await matchingPrewarm?.waitForCompletion(deadline: deadline)
                 let format = try await self.requestFormat(for: connection)
                 return try await attempt(connection, format: format, deadline: deadline)
             }
@@ -364,7 +472,8 @@ class EnhancementService {
     private func processRequest(
         text: String, trimmedText: String, task: ProcessingTask, operation: String, context: String,
         maxCompletionTokens: Int, acceptsEmptyOutput: Bool, onPartialText: PartialTextHandler?,
-        connection: ModelConnection, format: RequestFormat, deadline: FirstModelTextDeadline?
+        connection: ModelConnection, format: RequestFormat, deadline: FirstModelTextDeadline?,
+        onPrefill: (@MainActor @Sendable () -> Void)? = nil
     ) async throws -> String {
         try Task.checkCancellation()
 
@@ -375,16 +484,18 @@ class EnhancementService {
         let learnedTerms = usesTerms ? await MainActor.run { EditLearningStore.shared.entries.map { $0.pair.to } } : []
         let terms = usesTerms ? VocabularyCorrections.relevantTerms(settings.customVocabularyTerms + learnedTerms, in: text) : []
         let streams = deadline != nil || onPartialText != nil
-        let body = try completionBody(
+        var body = try completionBody(
             text: text, task: task, context: allowedContext, terms: terms, connection: connection, format: format,
             maxCompletionTokens: maxCompletionTokens,
-            streams: streams || (acceptsEmptyOutput && (format == .mlxVLM || connection.prewarmsOverNetwork))
+            streams: streams || onPrefill != nil || (acceptsEmptyOutput && (format == .mlxVLM || connection.prewarmsOverNetwork))
         )
+        if onPrefill != nil { body.returnProgress = true }
+        let timeout = acceptsEmptyOutput ? Self.prewarmTimeout : 60
         let enhancedText: String?
         do {
             let response = try await Self.complete(body, on: connection, operation: operation, isModelCheck: isModelCheck,
-                                                   timeout: acceptsEmptyOutput ? 15 : 60,
-                                                   deadline: deadline, onPartialText: onPartialText)
+                                                   timeout: timeout, deadline: deadline,
+                                                   onPartialText: onPartialText, onPrefill: onPrefill)
             let result = response?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if format == .mlxVLM, !acceptsEmptyOutput,
                result.isEmpty || (result != trimmedText && Self.isMissingTranscriptReply(result)) {
@@ -399,7 +510,7 @@ class EnhancementService {
                 maxCompletionTokens: maxCompletionTokens, streams: streams
             )
             enhancedText = try await Self.complete(fallback, on: connection, operation: operation, isModelCheck: isModelCheck,
-                                                   timeout: acceptsEmptyOutput ? 15 : 60,
+                                                   timeout: timeout,
                                                    deadline: deadline, onPartialText: onPartialText)
         }
 
@@ -471,7 +582,7 @@ class EnhancementService {
     private static func complete(
         _ body: ChatCompletionRequest, on connection: ModelConnection, operation: String,
         isModelCheck: Bool, timeout: TimeInterval = 60, deadline: FirstModelTextDeadline? = nil,
-        onPartialText: PartialTextHandler? = nil
+        onPartialText: PartialTextHandler? = nil, onPrefill: (@MainActor @Sendable () -> Void)? = nil
     ) async throws -> String? {
         var request = URLRequest(url: connection.url, timeoutInterval: timeout)
         request.httpMethod = "POST"
@@ -503,7 +614,7 @@ class EnhancementService {
                                                               usesTransientContext: usesTransientContext,
                                                               usesClaudeAPI: connection.usesClaudeAPI,
                                                               deadline: deadline,
-                                                              onPartialText: onPartialText)
+                                                              onPartialText: onPartialText, onPrefill: onPrefill)
                     }
                     // Some compatible servers return a complete JSON response even with stream enabled.
                     var data = Data()
@@ -591,7 +702,7 @@ class EnhancementService {
     private static func readCompletionStream(
         _ bytes: URLSession.AsyncBytes, operation: String, isModelCheck: Bool,
         usesTransientContext: Bool, usesClaudeAPI: Bool, deadline: FirstModelTextDeadline?,
-        onPartialText: PartialTextHandler?
+        onPartialText: PartialTextHandler?, onPrefill: (@MainActor @Sendable () -> Void)?
     ) async throws -> String? {
         let decoder = JSONDecoder()
         var events = ServerSentEventBuffer()
@@ -599,6 +710,7 @@ class EnhancementService {
         var hasVisibleText = false
         var holdPreview = usesTransientContext
         var reachedFinish = false
+        var reportedPrefill = false
         for try await byte in bytes {
             guard let event = events.append(byte), !event.isEmpty else { continue }
             try Task.checkCancellation()
@@ -625,7 +737,8 @@ class EnhancementService {
                     continue
                 }
             } else {
-                let chunk = try decoder.decode(ChatCompletionChunk.self, from: Data(event.utf8))
+                let data = Data(event.utf8)
+                let chunk = try decoder.decode(ChatCompletionChunk.self, from: data)
                 if let error = chunk.error {
                     if usesTransientContext, error.message.localizedCaseInsensitiveContains("transient_context") {
                         throw EnhancementError.transientContextRejected
@@ -633,6 +746,12 @@ class EnhancementService {
                     throw EnhancementError.apiError(error.message)
                 }
                 if !isModelCheck { logMLXMetrics(chunk.mlxDSparkMetrics, operation: operation) }
+                if let onPrefill, !reportedPrefill,
+                   let progress = (try? decoder.decode(SplashPrefillEvent.self, from: data))?.promptProgress,
+                   progress.cache >= 0, progress.processed >= progress.cache, progress.processed < progress.total {
+                    reportedPrefill = true
+                    await onPrefill()
+                }
                 guard let choice = chunk.choices?.first(where: { ($0.index ?? 0) == 0 }) else { continue }
                 fragment = choice.delta?.content
                 if choice.finishReason != nil { reachedFinish = true }
@@ -881,12 +1000,22 @@ class EnhancementService {
 /// The progress and timer tasks may run on different executors.
 private final class FirstModelTextDeadline: @unchecked Sendable {
     private let clock = ContinuousClock()
-    private let expiresAt: ContinuousClock.Instant
+    private let prefillExpiresAt: ContinuousClock.Instant?
+    private var expiresAt: ContinuousClock.Instant
     private let lock = NSLock()
     private var hasText = false
 
-    private init(timeout: Duration) {
-        expiresAt = clock.now + timeout
+    private init(timeout: Duration, prefillGrace: Duration?) {
+        let initialExpiry = clock.now + timeout
+        expiresAt = initialExpiry
+        prefillExpiresAt = prefillGrace.map { initialExpiry + $0 }
+    }
+
+    func confirmedPrefill() {
+        lock.withLock {
+            guard let prefillExpiresAt, !hasText, clock.now < expiresAt else { return }
+            expiresAt = prefillExpiresAt
+        }
     }
 
     func receivedText() throws {
@@ -898,16 +1027,19 @@ private final class FirstModelTextDeadline: @unchecked Sendable {
     }
 
     private func waitForTimeout() async throws {
-        try await clock.sleep(until: expiresAt)
-        try lock.withLock {
-            if !hasText { throw EnhancementError.firstTextTimeout }
+        while let wakeAt = lock.withLock({ hasText ? nil : expiresAt }) {
+            try await clock.sleep(until: wakeAt)
+            try lock.withLock {
+                if !hasText, clock.now >= expiresAt { throw EnhancementError.firstTextTimeout }
+            }
         }
     }
 
     static func run<Value: Sendable>(
-        timeout: Duration, operation: @escaping @Sendable (FirstModelTextDeadline) async throws -> Value
+        timeout: Duration, prefillGrace: Duration? = nil,
+        operation: @escaping @Sendable (FirstModelTextDeadline) async throws -> Value
     ) async throws -> Value {
-        let deadline = FirstModelTextDeadline(timeout: timeout)
+        let deadline = FirstModelTextDeadline(timeout: timeout, prefillGrace: prefillGrace)
         return try await withThrowingTaskGroup(of: Value?.self) { group in
             group.addTask { .some(try await operation(deadline)) }
             group.addTask {
@@ -982,26 +1114,84 @@ private struct ModelConnection: Equatable, Sendable {
 }
 
 private actor PrimaryModelHealth {
-    private enum State {
-        case ready, unavailable, unknown
+    enum RequestReadiness {
+        case normal, coldStart, unavailable
+    }
+
+    enum State {
+        case ready, splashReady, unavailable, unknown
+    }
+
+    private struct Check {
+        let id = UUID()
+        let task: Task<State, Never>
+    }
+
+    private struct Endpoint {
+        let connection: ModelConnection
+        var usedColdStartAllowance = false
+        var result: (state: State, expiresAt: ContinuousClock.Instant)?
+        var check: Check?
     }
 
     private let clock = ContinuousClock()
-    private var lastCheck: (connection: ModelConnection, state: State, expiresAt: ContinuousClock.Instant)?
+    private var active: Endpoint?
 
-    func isUnavailable(_ connection: ModelConnection) -> Bool {
-        guard let lastCheck, lastCheck.connection == connection, lastCheck.expiresAt > clock.now else { return false }
-        return lastCheck.state == .unavailable
+    func currentState(for connection: ModelConnection) async -> State {
+        if let cached = freshState(for: connection) { return cached }
+        let state = await checkHealth(for: connection)
+        return freshState(for: connection) ?? state
+    }
+
+    func beginRequest(for connection: ModelConnection) async throws -> RequestReadiness {
+        guard connection.canPrewarm else { return .normal }
+        let state = await currentState(for: connection)
+        try Task.checkCancellation()
+        switch state {
+        case .unavailable:
+            return .unavailable
+        case .ready, .splashReady:
+            guard active?.connection == connection, active?.usedColdStartAllowance == false else { return .normal }
+            active?.usedColdStartAllowance = true
+            return .coldStart
+        case .unknown:
+            return .normal
+        }
     }
 
     func refresh(_ connection: ModelConnection) async {
+        _ = await checkHealth(for: connection)
+    }
+
+    private func freshState(for connection: ModelConnection) -> State? {
+        guard let active, active.connection == connection,
+              let result = active.result, result.expiresAt > clock.now else { return nil }
+        return result.state
+    }
+
+    private func checkHealth(for connection: ModelConnection) async -> State {
+        if active?.connection != connection { active = Endpoint(connection: connection) }
+        let check: Check
+        if let existing = active?.check {
+            check = existing
+        } else {
+            check = Check(task: Task { await Self.probe(connection) })
+            active?.check = check
+        }
+        let state = await check.task.value
+        if active?.check?.id == check.id {
+            active?.check = nil
+            active?.result = (state, clock.now + .seconds(8))
+            if state == .unavailable { active?.usedColdStartAllowance = false }
+        }
+        return state
+    }
+
+    private static func probe(_ connection: ModelConnection) async -> State {
         let base = connection.healthBaseURL
-        let readiness = await Self.check(base.appendingPathComponent("ready"))
-        let state = readiness == .unknown && !Task.isCancelled
-            ? await Self.check(base.appendingPathComponent("health"))
-            : readiness
-        guard !Task.isCancelled else { return }
-        lastCheck = (connection, state, clock.now + .seconds(8))
+        let readiness = await check(base.appendingPathComponent("ready"))
+        if readiness == .unknown { return await check(base.appendingPathComponent("health")) }
+        return readiness
     }
 
     private static func check(_ url: URL) async -> State {
@@ -1012,10 +1202,13 @@ private actor PrimaryModelHealth {
             return try await FirstModelTextDeadline.run(timeout: .seconds(2)) { _ in
                 let (bytes, response) = try await URLSession.shared.bytes(for: healthRequest)
                 defer { bytes.task.cancel() }
-                guard let status = (response as? HTTPURLResponse)?.statusCode else { return .unknown }
-                switch status {
-                case 200..<300: return .ready
-                case 502, 503, 504: return .unavailable
+                guard let http = response as? HTTPURLResponse else { return .unknown }
+                switch http.statusCode {
+                case 200..<300:
+                    let server = http.value(forHTTPHeaderField: "Server")?
+                        .split(whereSeparator: { $0 == "/" || $0.isWhitespace }).first?.lowercased()
+                    return server == "splash" ? .splashReady : .ready
+                case 500, 502...504: return .unavailable
                 default: return .unknown
                 }
             }
@@ -1076,11 +1269,13 @@ struct ChatCompletionRequest: Codable {
     let maxCompletionTokens: Int
     let transientContext: String?
     let stream: Bool?
+    var returnProgress: Bool?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, temperature, stream
         case maxCompletionTokens = "max_completion_tokens"
         case transientContext = "transient_context"
+        case returnProgress = "return_progress"
     }
 }
 
@@ -1215,6 +1410,20 @@ private struct ChatCompletionChunk: Decodable {
         private struct Detail: Decodable {
             let message: String
         }
+    }
+}
+
+private struct SplashPrefillEvent: Decodable {
+    let promptProgress: Progress?
+
+    enum CodingKeys: String, CodingKey {
+        case promptProgress = "prompt_progress"
+    }
+
+    struct Progress: Decodable {
+        let total: Int
+        let cache: Int
+        let processed: Int
     }
 }
 

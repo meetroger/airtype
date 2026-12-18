@@ -517,10 +517,7 @@ class AppState: ObservableObject {
     private var aneEncodingTask: Task<Void, Never>?
     private var aneRecordingID: UUID?
     private var localASRPrewarmRequest: (id: UUID, task: Task<Void, Never>)?
-    private var localLLMPrewarmRequest: (
-        operation: EnhancementService.ProcessingTask,
-        task: Task<Void, Never>
-    )?
+    private var localLLMPrewarmRequest: EnhancementService.PrewarmRequest?
     private var primaryLLMHealthTask: Task<Void, Never>?
     private var isStartingPushToTalk = false
     private var isPreparingRecording = false
@@ -1153,27 +1150,11 @@ class AppState: ObservableObject {
             cancelLocalLLMPrewarm()
             return
         }
-        if localLLMPrewarmRequest?.operation == operation { return }
-
-        cancelLocalLLMPrewarm()
-        debugLog("Preparing LLM request for \(operation)")
-        let service = enhancementService
-        let task = Task {
-            do {
-                try await service.prewarm(for: operation)
-                try Task.checkCancellation()
-                debugLog("Prepared LLM request for \(operation)")
-            } catch is CancellationError {
-                debugLog("LLM preparation cancelled for \(operation)")
-            } catch {
-                debugLog("LLM preparation failed for \(operation): \(error.localizedDescription)")
-            }
-        }
-        localLLMPrewarmRequest = (operation, task)
+        localLLMPrewarmRequest = enhancementService.startPrewarm(for: operation, reusing: localLLMPrewarmRequest)
     }
 
     private func cancelLocalLLMPrewarm() {
-        localLLMPrewarmRequest?.task.cancel()
+        localLLMPrewarmRequest?.cancel()
         localLLMPrewarmRequest = nil
     }
 
@@ -1325,7 +1306,6 @@ class AppState: ObservableObject {
                     restoreDictationAudio()
                 }
             }
-            cancelLocalLLMPrewarm()
         }
 
         if shouldUseStreaming {
@@ -1814,9 +1794,7 @@ class AppState: ObservableObject {
         let context = await cursorContextTask?.value ?? ""
         guard session == deliverySession else { throw CancellationError() }
         cursorContextTask = nil
-        cancelLocalLLMPrewarm()
         try Task.checkCancellation()
-        guard session == deliverySession else { throw CancellationError() }
 
         let showPartialText: EnhancementService.PartialTextHandler = { [weak self] text in
             guard let self, self.deliverySession == session, !Task.isCancelled else { return }
@@ -1870,6 +1848,7 @@ class AppState: ObservableObject {
             streamOutput("\n--- \(operation) to \(targetLanguage.rawValue)... ---")
             let finalText = try await enhancementService.translate(
                 text: transcription, to: targetLanguage, context: context,
+                prewarm: localLLMPrewarmRequest,
                 onFallback: onFallback, onPartialText: onPartialText
             )
             debugLog("\(targetLanguage.rawValue) result: \(finalText)")
@@ -1887,6 +1866,7 @@ class AppState: ObservableObject {
             streamOutput("\n--- Enhancing text... ---")
             finalText = try await enhancementService.enhance(
                 text: finalText, scene: activeScene, context: context,
+                prewarm: localLLMPrewarmRequest,
                 onFallback: onFallback, onPartialText: onPartialText
             )
             debugLog("Enhanced result: \(finalText)")
@@ -1898,7 +1878,8 @@ class AppState: ObservableObject {
             processingProgress = 0.75
             streamOutput("\n--- Aligning terminology... ---")
             finalText = try await enhancementService.alignVocabulary(
-                text: finalText, context: context, onFallback: onFallback, onPartialText: onPartialText
+                text: finalText, context: context, prewarm: localLLMPrewarmRequest,
+                onFallback: onFallback, onPartialText: onPartialText
             )
             debugLog("Vocabulary-aligned result: \(finalText)")
             streamOutput("\n--- Vocabulary-aligned text ---")
