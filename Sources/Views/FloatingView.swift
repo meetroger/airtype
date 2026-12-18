@@ -228,8 +228,12 @@ struct FloatingView: View {
         }
     }
 
+    private var recordingPreview: String {
+        appState.aneDraftText.isEmpty ? appState.partialTranscription : appState.aneDraftText
+    }
+
     private var showStreamingText: Bool {
-        appState.isRecording && !appState.partialTranscription.isEmpty
+        appState.isRecording && !recordingPreview.isEmpty
     }
 
     private var showsPartialModelText: Bool {
@@ -243,7 +247,7 @@ struct FloatingView: View {
                 HStack(spacing: 6) {
                     PulsingDot()
 
-                    Text("REC")
+                    Text(appState.aneDraftText.isEmpty ? "REC" : "DRAFT")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(tertiaryLabelColor)
 
@@ -270,7 +274,7 @@ struct FloatingView: View {
                 // Streaming text
                 ScrollViewReader { proxy in
                     ScrollView {
-                        Text(appState.partialTranscription)
+                        Text(recordingPreview)
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(labelColor)
                             .lineSpacing(4)
@@ -280,7 +284,7 @@ struct FloatingView: View {
                             .id("streamingText")
                     }
                     .onAppear { proxy.scrollTo("streamingText", anchor: .bottom) }
-                    .onChange(of: appState.partialTranscription) {
+                    .onChange(of: recordingPreview) {
                         withAnimation(.easeOut(duration: 0.15)) {
                             proxy.scrollTo("streamingText", anchor: .bottom)
                         }
@@ -356,9 +360,9 @@ struct FloatingView: View {
                         proxy.scrollTo("modelText", anchor: .bottom)
                     }
                 }
-            } else if !appState.partialTranscription.isEmpty {
+            } else if !recordingPreview.isEmpty {
                 ScrollView {
-                    Text(appState.partialTranscription)
+                    Text(recordingPreview)
                         .font(.system(size: 13))
                         .foregroundStyle(labelColor)
                         .frame(maxWidth: .infinity, alignment: .leading)

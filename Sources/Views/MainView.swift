@@ -554,6 +554,10 @@ struct MainView: View {
                 Text("Core ML · CPU + Neural Engine")
             }
             SettingsCardDivider()
+            Toggle("Live transcription preview", isOn: $settings.aneDraftsEnabled)
+                .toggleStyle(.switch)
+                .help("Shows a draft after about half a second of quiet. AirType transcribes the full recording when you stop.")
+            SettingsCardDivider()
             SettingsCardRow(label: "Model Files") {
                 HStack {
                     Text(ANEModelBundle.supported

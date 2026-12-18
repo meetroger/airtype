@@ -594,6 +594,10 @@ class Settings: ObservableObject {
         didSet { defaults.set(allowCloudContext, forKey: "allow_cloud_context") }
     }
 
+    @Published var aneDraftsEnabled = UserDefaults.standard.object(forKey: "ane_drafts_enabled") as? Bool ?? true {
+        didSet { defaults.set(aneDraftsEnabled, forKey: "ane_drafts_enabled") }
+    }
+
     @Published var localDraftsEnabled = UserDefaults.standard.bool(forKey: "local_drafts_enabled") {
         didSet { defaults.set(localDraftsEnabled, forKey: "local_drafts_enabled") }
     }

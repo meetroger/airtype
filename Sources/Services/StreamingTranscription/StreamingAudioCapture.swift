@@ -176,29 +176,32 @@ class StreamingAudioCapture {
         }
     }
 
-    /// The original mono 16 kHz PCM for speculative ANE encoding of the first model segment.
-    func anePrefix(after byteCount: Int) async -> Data? {
+    /// Mono 16 kHz PCM, bounded to one ANE model segment.
+    func aneSnapshot(after byteOffset: UInt64) async -> (pcm: Data, endByteOffset: UInt64)? {
         await withCheckedContinuation { continuation in
             recordingQueue.async { [weak self] in
                 guard let self, let source = self.recordingURL else {
                     continuation.resume(returning: nil)
                     return
                 }
-                let count = Int(min(self.recordedByteCount, 30 * 32_000))
-                guard count >= 32_000, count - byteCount >= 3_200 else {
+                let end = self.recordedByteCount
+                let count = min(end, 30 * 32_000)
+                guard count >= 32_000, end >= byteOffset, end - byteOffset >= 3_200 else {
                     continuation.resume(returning: nil)
                     return
                 }
-                let data: Data?
                 do {
                     let input = try FileHandle(forReadingFrom: source)
                     defer { try? input.close() }
-                    try input.seek(toOffset: 44)
-                    data = try input.read(upToCount: count)
+                    try input.seek(toOffset: 44 + end - count)
+                    guard let pcm = try input.read(upToCount: Int(count)), pcm.count == Int(count) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: (pcm, end))
                 } catch {
-                    data = nil
+                    continuation.resume(returning: nil)
                 }
-                continuation.resume(returning: data?.count == count ? data : nil)
             }
         }
     }

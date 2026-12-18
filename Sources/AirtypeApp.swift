@@ -460,6 +460,7 @@ class AppState: ObservableObject {
     @Published var processingStage = ""
     @Published var processingProgress: Double = 0.0  // 0.0 to 1.0
     @Published var transcriptionChunkInfo = ""       // e.g., "Chunk 2/5"
+    @Published private(set) var aneDraftText = ""
     @Published var partialTranscription = ""         // Accumulated text during chunked transcription
     @Published private(set) var partialModelText = ""
     @Published private(set) var activeFallbackModel: EnhancementService.FallbackModel?
@@ -1043,20 +1044,44 @@ class AppState: ObservableObject {
         guard #available(macOS 15, *), settings.transcriptionProvider == .localMLX,
               settings.localASRBackend == .ane, ANEModelBundle.supported, ANEModelBundle.installed else { return }
         let id = deliverySession
+        aneDraftText = ""
         aneRecordingID = id
         aneEncodingTask = Task { [weak self] in
             do {
                 // A load already in progress can be used after the hotkey is released.
                 try await Task { try await QwenANERunner.shared.prepare() }.value
-                var lastByteCount = 0
+                var lastByteOffset: UInt64 = 0
                 while !Task.isCancelled {
                     try await Task.sleep(for: .milliseconds(100))
                     guard let self, self.aneRecordingID == id, self.isRecording else { return }
-                    guard let pcm = await self.audioRecorder.anePrefix(after: lastByteCount) else { continue }
+                    guard self.settings.transcriptionProvider == .localMLX, self.settings.localASRBackend == .ane else {
+                        self.aneDraftText = ""
+                        return
+                    }
+                    let draftLanguage = self.settings.aneDraftsEnabled ? self.settings.localMLXLanguage : nil
+                    if draftLanguage == nil {
+                        self.aneDraftText = ""
+                        if lastByteOffset >= 30 * 32_000 { continue }
+                    }
+                    guard let snapshot = await self.audioRecorder.aneSnapshot(after: lastByteOffset) else { continue }
                     try Task.checkCancellation()
-                    lastByteCount = pcm.count
-                    try await QwenANERunner.shared.encodeDuringRecording(pcm, recordingID: id)
-                    if lastByteCount == 30 * 32_000 { return }
+                    lastByteOffset = snapshot.endByteOffset
+                    do {
+                        let text = try await QwenANERunner.shared.processPause(
+                            snapshot.pcm, endByteOffset: lastByteOffset, recordingID: id, draftLanguage: draftLanguage
+                        )
+                        try Task.checkCancellation()
+                        guard self.aneRecordingID == id, self.isRecording else { return }
+                        if let text, !text.isEmpty, self.settings.aneDraftsEnabled,
+                           self.settings.transcriptionProvider == .localMLX, self.settings.localASRBackend == .ane {
+                            self.aneDraftText = SpokenPunctuationFormatter.format(text)
+                            debugLog("ANE draft visible")
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        debugLog("ANE draft update failed: \(error.localizedDescription)")
+                    }
                 }
             } catch is CancellationError {
                 return
@@ -1072,8 +1097,11 @@ class AppState: ObservableObject {
         aneEncodingTask = nil
         let id = aneRecordingID
         aneRecordingID = nil
-        if !keepCache, let id, #available(macOS 15, *) {
-            Task { await QwenANERunner.shared.discardEncoding(for: id) }
+        if !keepCache {
+            aneDraftText = ""
+            if let id, #available(macOS 15, *) {
+                Task { await QwenANERunner.shared.discardEncoding(for: id) }
+            }
         }
         return id
     }
@@ -1282,6 +1310,7 @@ class AppState: ObservableObject {
                 Task { await QwenANERunner.shared.discardEncoding(for: recordingID) }
             }
             if session == deliverySession {
+                if useANE { aneDraftText = "" }
                 if !partialModelText.isEmpty { partialModelText = "" }
                 if activeFallbackModel != nil { activeFallbackModel = nil }
                 cursorContextTask?.cancel()
@@ -1462,6 +1491,10 @@ class AppState: ObservableObject {
             // Step 3: Insert at cursor
             guard session == deliverySession else { return }
             try Task.checkCancellation()
+            if useANE {
+                aneDraftText = ""
+                debugLog("ANE stop to final text ready: \(stoppedAt.duration(to: .now))")
+            }
             debugLog("Inserting text...")
             streamOutput("\n--- Inserting at cursor ---")
             processingProgress = 0.95

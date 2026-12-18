@@ -49,9 +49,11 @@ actor QwenANERunner {
         encodedSamples = 0
     }
 
-    func encodeDuringRecording(_ pcm: Data, recordingID: UUID) throws {
+    func processPause(
+        _ pcm: Data, endByteOffset: UInt64, recordingID: UUID, draftLanguage: LocalMLXLanguage?
+    ) throws -> String? {
         try Task.checkCancellation()
-        guard let runtime, isLoaded() else { return }
+        guard let runtime, isLoaded() else { return nil }
         if cachedRecording != recordingID {
             if let cachedRecording { discardEncoding(for: cachedRecording) }
             cachedRecording = recordingID
@@ -60,6 +62,7 @@ actor QwenANERunner {
             bytes.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32_768 }
         }
         let pause = 8_000
+        guard samples.count >= pause else { return nil }
         let threshold: Float = 0.01 // -40 dBFS RMS in each 50 ms block.
         let quietTail = samples.suffix(pause)
         let quiet = (0..<10).allSatisfy { block in
@@ -67,13 +70,28 @@ actor QwenANERunner {
             let energy = quietTail[start..<(start + 800)].reduce(Float.zero) { $0 + $1 * $1 }
             return energy < threshold * threshold * 800
         }
+        let offset = Int(endByteOffset / 2) - samples.count
         let speechEnd = samples.count - pause
-        guard quiet, speechEnd - encodedSamples >= 8_000,
-              samples[encodedSamples..<speechEnd].contains(where: { abs($0) > 0.015 }) else { return }
+        let absoluteEnd = offset + speechEnd
+        let newSpeechStart = max(0, encodedSamples - offset)
+        guard quiet, absoluteEnd - encodedSamples >= pause,
+              samples[newSpeechStart..<speechEnd].contains(where: { abs($0) > 0.015 }) else { return nil }
+        // Keep the prefix cache for the final pass. Sliding preview windows have different boundaries.
+        guard offset == 0 || draftLanguage != nil else { return nil }
+        var windowCache = QwenANEEncodingCache()
         let start = ContinuousClock.now
-        _ = try runtime.encode(Array(samples.prefix(speechEnd)), cache: &encoding)
-        encodedSamples = speechEnd
-        debugLog("ANE recording prefix encoded: samples=\(speechEnd), elapsed=\(start.duration(to: .now))")
+        let prefix = Array(samples.prefix(speechEnd))
+        let audio = offset == 0
+            ? try runtime.encode(prefix, cache: &encoding)
+            : try runtime.encode(prefix, cache: &windowCache)
+        encodedSamples = absoluteEnd
+        debugLog("ANE recording window encoded: samples=\(absoluteEnd), elapsed=\(start.duration(to: .now))")
+        guard let draftLanguage else { return nil }
+        let decodingStart = ContinuousClock.now
+        let text = try runtime.transcribeChunk(audio, language: draftLanguage)
+        try Task.checkCancellation()
+        debugLog("ANE draft decoded: samples=\(absoluteEnd), elapsed=\(decodingStart.duration(to: .now))")
+        return text
     }
 
     func prepare() throws {
@@ -342,7 +360,7 @@ private final class QwenANERuntime {
         return audioRows
     }
 
-    private func transcribeChunk(_ audio: [[Float16]], language: LocalMLXLanguage) throws -> String {
+    func transcribeChunk(_ audio: [[Float16]], language: LocalMLXLanguage) throws -> String {
         // Pretokenized fixed portions of the pinned tokenizer's chat template.
         let prefix = [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
         var suffix = [151670, 151645, 198, 151644, 77091, 198]

@@ -232,8 +232,8 @@ class AudioRecorder: NSObject, ObservableObject {
         await audioCapture?.previewSnapshot(after: byteOffset)
     }
 
-    func anePrefix(after byteCount: Int) async -> Data? {
-        await audioCapture?.anePrefix(after: byteCount)
+    func aneSnapshot(after byteOffset: UInt64) async -> (pcm: Data, endByteOffset: UInt64)? {
+        await audioCapture?.aneSnapshot(after: byteOffset)
     }
 
     func stopRecording(keepWAV: Bool = false) async throws -> URL? {
