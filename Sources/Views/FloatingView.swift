@@ -229,7 +229,10 @@ struct FloatingView: View {
     }
 
     private var recordingPreview: String {
-        appState.aneDraftText.isEmpty ? appState.partialTranscription : appState.aneDraftText
+        if let preview = appState.anePreview {
+            return [preview.confirmed, preview.draft].filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        return appState.partialTranscription
     }
 
     private var showStreamingText: Bool {
@@ -240,6 +243,15 @@ struct FloatingView: View {
         appState.isProcessing && !appState.partialModelText.isEmpty
     }
 
+    private func previewSection(_ title: String, text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(secondaryLabelColor)
+            Text(text)
+        }
+    }
+
     private var recordingExpandedView: some View {
         VStack(spacing: 0) {
             if showStreamingText {
@@ -247,7 +259,7 @@ struct FloatingView: View {
                 HStack(spacing: 6) {
                     PulsingDot()
 
-                    Text(appState.aneDraftText.isEmpty ? "REC" : "DRAFT")
+                    Text("REC")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(tertiaryLabelColor)
 
@@ -274,14 +286,25 @@ struct FloatingView: View {
                 // Streaming text
                 ScrollViewReader { proxy in
                     ScrollView {
-                        Text(recordingPreview)
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(labelColor)
-                            .lineSpacing(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .id("streamingText")
+                        VStack(alignment: .leading, spacing: 12) {
+                            if let preview = appState.anePreview {
+                                if !preview.confirmed.isEmpty {
+                                    previewSection("Confirmed", text: preview.confirmed)
+                                }
+                                if !preview.draft.isEmpty {
+                                    previewSection("Draft", text: preview.draft)
+                                }
+                            } else {
+                                Text(recordingPreview)
+                            }
+                        }
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(labelColor)
+                        .lineSpacing(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .id("streamingText")
                     }
                     .onAppear { proxy.scrollTo("streamingText", anchor: .bottom) }
                     .onChange(of: recordingPreview) {

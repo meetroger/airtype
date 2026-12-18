@@ -5,6 +5,7 @@ import Foundation
 
 struct QwenANEAdapter: LocalASRAdapter {
     var recordingID: UUID? = nil
+    var useConfirmedSegments = true
 
     func transcribe(
         audioURL: URL,
@@ -14,8 +15,15 @@ struct QwenANEAdapter: LocalASRAdapter {
         guard ANEModelBundle.supported, #available(macOS 15, *) else {
             throw ANEError.message(ANEModelBundle.unavailableMessage)
         }
-        return try await QwenANERunner.shared.transcribe(audioURL, language: language, recordingID: recordingID)
+        return try await QwenANERunner.shared.transcribe(
+            audioURL, language: language, recordingID: recordingID, useConfirmedSegments: useConfirmedSegments
+        )
     }
+}
+
+struct QwenANERecordingPreview {
+    let confirmed: String
+    let draft: String
 }
 
 @available(macOS 15, *)
@@ -26,6 +34,13 @@ actor QwenANERunner {
     private var cachedRecording: UUID?
     private var encoding = QwenANEEncodingCache()
     private var encodedSamples = 0
+    private var confirmedEnd = 0
+    private var confirmedSegments: [String] = []
+    private var recordingLanguage: LocalMLXLanguage?
+    private var candidate: (speechEnd: Int, text: String)?
+    private var checkedPause: Int?
+    private let quietThreshold: Float = 0.01 // -40 dBFS RMS.
+    private let levelBlock = 800 // 50 ms at 16 kHz.
 
     func isLoaded() -> Bool {
         runtime != nil && loadedManifest == Self.manifestDate
@@ -47,50 +62,110 @@ actor QwenANERunner {
         cachedRecording = nil
         encoding = QwenANEEncodingCache()
         encodedSamples = 0
+        confirmedEnd = 0
+        confirmedSegments = []
+        recordingLanguage = nil
+        candidate = nil
+        checkedPause = nil
     }
 
     func processPause(
-        _ pcm: Data, endByteOffset: UInt64, recordingID: UUID, draftLanguage: LocalMLXLanguage?
-    ) throws -> String? {
+        _ pcm: Data, endByteOffset: UInt64, recordingID: UUID,
+        language: LocalMLXLanguage, showDraft: Bool, confirmSegments: Bool
+    ) throws -> QwenANERecordingPreview? {
         try Task.checkCancellation()
         guard let runtime, isLoaded() else { return nil }
-        if cachedRecording != recordingID {
+        if cachedRecording != recordingID || recordingLanguage != language {
             if let cachedRecording { discardEncoding(for: cachedRecording) }
             cachedRecording = recordingID
+            recordingLanguage = language
         }
         let samples = pcm.withUnsafeBytes { bytes in
             bytes.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32_768 }
         }
-        let pause = 8_000
-        guard samples.count >= pause else { return nil }
-        let threshold: Float = 0.01 // -40 dBFS RMS in each 50 ms block.
-        let quietTail = samples.suffix(pause)
-        let quiet = (0..<10).allSatisfy { block in
-            let start = quietTail.startIndex + block * 800
-            let energy = quietTail[start..<(start + 800)].reduce(Float.zero) { $0 + $1 * $1 }
-            return energy < threshold * threshold * 800
+        let end = Int(endByteOffset / 2)
+        let offset = end - samples.count
+        let start = max(offset, confirmedEnd)
+        let minimumConfirmationSilence = 19_200 // 1.2 seconds.
+
+        if confirmSegments, start == confirmedEnd, let candidate,
+           candidate.speechEnd - start >= 32_000,
+           end - candidate.speechEnd >= minimumConfirmationSilence,
+           checkedPause != candidate.speechEnd {
+            // A decode can outlast the pause that launched it. Check the
+            // recorded interval at the candidate, even if speech has resumed.
+            let quietStart = candidate.speechEnd - offset
+            let quietEnd = quietStart + minimumConfirmationSilence
+            checkedPause = candidate.speechEnd
+            if stride(from: quietStart, to: quietEnd, by: levelBlock).allSatisfy({ isQuiet(samples, at: $0) }) {
+                // Keep 400 ms of verified quiet on the earlier side of the cut.
+                let cut = candidate.speechEnd + 6_400
+                let segment = Array(samples[(start - offset)..<(cut - offset)])
+                let verified = try decodeRecordingWindow(segment, start: start, language: language, runtime: runtime)
+                try Task.checkCancellation()
+                if verified == candidate.text, verified.filter({ $0.isLetter || $0.isNumber }).count >= 4 {
+                    confirmedSegments.append(verified)
+                    confirmedEnd = cut
+                    encoding = QwenANEEncodingCache()
+                    self.candidate = nil
+                    debugLog("ANE segment confirmed: count=\(confirmedSegments.count), endSamples=\(cut)")
+                    return QwenANERecordingPreview(confirmed: confirmedSegments.joined(separator: " "), draft: "")
+                }
+                // A later pause can verify the larger open segment. The final
+                // pass hears the whole remainder if the boundary stays unclear.
+                debugLog("ANE segment deferred: unstable confirmation at sample \(candidate.speechEnd)")
+            }
         }
-        let offset = Int(endByteOffset / 2) - samples.count
-        let speechEnd = samples.count - pause
-        let absoluteEnd = offset + speechEnd
-        let newSpeechStart = max(0, encodedSamples - offset)
-        guard quiet, absoluteEnd - encodedSamples >= pause,
-              samples[newSpeechStart..<speechEnd].contains(where: { abs($0) > 0.015 }) else { return nil }
-        // Keep the prefix cache for the final pass. Sliding preview windows have different boundaries.
-        guard offset == 0 || draftLanguage != nil else { return nil }
-        var windowCache = QwenANEEncodingCache()
-        let start = ContinuousClock.now
-        let prefix = Array(samples.prefix(speechEnd))
-        let audio = offset == 0
-            ? try runtime.encode(prefix, cache: &encoding)
-            : try runtime.encode(prefix, cache: &windowCache)
-        encodedSamples = absoluteEnd
-        debugLog("ANE recording window encoded: samples=\(absoluteEnd), elapsed=\(start.duration(to: .now))")
-        guard let draftLanguage else { return nil }
-        let decodingStart = ContinuousClock.now
-        let text = try runtime.transcribeChunk(audio, language: draftLanguage)
+
+        // Align blocks to the original recording so snapshots agree on where silence began.
+        let levelEnd = end - end % levelBlock
+        var speechEnd = levelEnd
+        while speechEnd - levelBlock >= start,
+              isQuiet(samples, at: speechEnd - offset - levelBlock) {
+            speechEnd -= levelBlock
+        }
+        guard levelEnd - speechEnd >= 8_000 else { return nil }
+        let newSpeechStart = max(start, encodedSamples)
+        guard speechEnd - newSpeechStart >= 3_200,
+              samples[(newSpeechStart - offset)..<(speechEnd - offset)].contains(where: { abs($0) > 0.015 }) else {
+            return nil
+        }
+        // Only contiguous segments can be confirmed; a sliding preview may
+        // have dropped the start of the current unconfirmed segment.
+        let canConfirm = confirmSegments && start == confirmedEnd
+        guard start == confirmedEnd || showDraft else { return nil }
+        let prefix = Array(samples[(start - offset)..<(speechEnd - offset)])
+        let text = try decodeRecordingWindow(
+            prefix, start: start, language: showDraft || canConfirm ? language : nil, runtime: runtime
+        )
         try Task.checkCancellation()
-        debugLog("ANE draft decoded: samples=\(absoluteEnd), elapsed=\(decodingStart.duration(to: .now))")
+        encodedSamples = speechEnd
+        if canConfirm, !text.isEmpty {
+            candidate = (speechEnd, text)
+        }
+        guard showDraft, !text.isEmpty else { return nil }
+        return QwenANERecordingPreview(confirmed: confirmedSegments.joined(separator: " "), draft: text)
+    }
+
+    private func isQuiet(_ samples: [Float], at start: Int) -> Bool {
+        let energy = samples[start..<(start + levelBlock)].reduce(Float.zero) { $0 + $1 * $1 }
+        return energy < quietThreshold * quietThreshold * Float(levelBlock)
+    }
+
+    private func decodeRecordingWindow(
+        _ samples: [Float], start: Int, language: LocalMLXLanguage?, runtime: QwenANERuntime
+    ) throws -> String {
+        var windowCache = QwenANEEncodingCache()
+        let began = ContinuousClock.now
+        let audio = start == confirmedEnd
+            ? try runtime.encode(samples, cache: &encoding)
+            : try runtime.encode(samples, cache: &windowCache)
+        debugLog("ANE recording window encoded: samples=\(start + samples.count), elapsed=\(began.duration(to: .now))")
+        guard let language else { return "" }
+        let decodingStart = ContinuousClock.now
+        let text = try runtime.transcribeChunk(audio, language: language)
+        try Task.checkCancellation()
+        debugLog("ANE draft decoded: samples=\(start + samples.count), elapsed=\(decodingStart.duration(to: .now))")
         return text
     }
 
@@ -115,7 +190,9 @@ actor QwenANERunner {
         }
     }
 
-    func transcribe(_ url: URL, language: LocalMLXLanguage, recordingID: UUID?) throws -> String {
+    func transcribe(
+        _ url: URL, language: LocalMLXLanguage, recordingID: UUID?, useConfirmedSegments: Bool = true
+    ) throws -> String {
         defer {
             if let recordingID { discardEncoding(for: recordingID) }
         }
@@ -123,8 +200,18 @@ actor QwenANERunner {
         try Task.checkCancellation()
         guard let runtime else { throw ANEError.message(ANEModelBundle.missingMessage) }
         let start = ContinuousClock.now
-        var cache = cachedRecording == recordingID ? encoding : QwenANEEncodingCache()
-        let text = try runtime.transcribe(url, language: language, cache: &cache)
+        let samples = try runtime.readAudio(url)
+        let belongsToRecording = cachedRecording == recordingID && recordingLanguage == language
+        let reuse = useConfirmedSegments && belongsToRecording && confirmedEnd <= samples.count
+        let startSample = reuse ? confirmedEnd : 0
+        let confirmed = reuse ? confirmedSegments : []
+        var cache = belongsToRecording && startSample == confirmedEnd ? encoding : QwenANEEncodingCache()
+        let remainder = samples[startSample...]
+        debugLog("ANE final audio: confirmed=\(confirmed.count), reusedSamples=\(startSample), remainingSamples=\(remainder.count)")
+        let tail = !confirmed.isEmpty && remainder.allSatisfy { $0 == 0 }
+            ? ""
+            : try runtime.transcribe(Array(remainder), language: language, cache: &cache)
+        let text = (confirmed + [tail]).filter { !$0.isEmpty }.joined(separator: " ")
         try Task.checkCancellation()
         debugLog("ANE transcription completed in \(start.duration(to: .now))")
         return text
@@ -204,8 +291,7 @@ private final class QwenANERuntime {
         }
     }
 
-    func transcribe(_ url: URL, language: LocalMLXLanguage, cache: inout QwenANEEncodingCache) throws -> String {
-        let samples = try readAudio(url)
+    func transcribe(_ samples: [Float], language: LocalMLXLanguage, cache: inout QwenANEEncodingCache) throws -> String {
         var segments: [String] = []
         var start = 0
         while start < samples.count {
@@ -228,8 +314,8 @@ private final class QwenANERuntime {
         return segments.joined(separator: " ")
     }
 
-    private func readAudio(_ url: URL) throws -> [Float] {
-        // ExtAudioFile decodes the recorder's M4A and converts to mono, 16 kHz, Float32.
+    func readAudio(_ url: URL) throws -> [Float] {
+        // ExtAudioFile reads the recording as mono, 16 kHz, Float32.
         var file: ExtAudioFileRef?
         guard ExtAudioFileOpenURL(url as CFURL, &file) == noErr, let file else {
             throw LocalMLXTranscriptionError.invalidAudioFile

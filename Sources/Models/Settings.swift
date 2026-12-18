@@ -594,6 +594,10 @@ class Settings: ObservableObject {
         didSet { defaults.set(allowCloudContext, forKey: "allow_cloud_context") }
     }
 
+    @Published var aneConfirmSegmentsEnabled = UserDefaults.standard.object(forKey: "ane_confirm_segments_enabled") as? Bool ?? true {
+        didSet { defaults.set(aneConfirmSegmentsEnabled, forKey: "ane_confirm_segments_enabled") }
+    }
+
     @Published var aneDraftsEnabled = UserDefaults.standard.object(forKey: "ane_drafts_enabled") as? Bool ?? true {
         didSet { defaults.set(aneDraftsEnabled, forKey: "ane_drafts_enabled") }
     }

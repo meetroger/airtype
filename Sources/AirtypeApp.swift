@@ -460,7 +460,7 @@ class AppState: ObservableObject {
     @Published var processingStage = ""
     @Published var processingProgress: Double = 0.0  // 0.0 to 1.0
     @Published var transcriptionChunkInfo = ""       // e.g., "Chunk 2/5"
-    @Published private(set) var aneDraftText = ""
+    @Published private(set) var anePreview: QwenANERecordingPreview?
     @Published var partialTranscription = ""         // Accumulated text during chunked transcription
     @Published private(set) var partialModelText = ""
     @Published private(set) var activeFallbackModel: EnhancementService.FallbackModel?
@@ -1044,7 +1044,7 @@ class AppState: ObservableObject {
         guard #available(macOS 15, *), settings.transcriptionProvider == .localMLX,
               settings.localASRBackend == .ane, ANEModelBundle.supported, ANEModelBundle.installed else { return }
         let id = deliverySession
-        aneDraftText = ""
+        anePreview = nil
         aneRecordingID = id
         aneEncodingTask = Task { [weak self] in
             do {
@@ -1055,27 +1055,32 @@ class AppState: ObservableObject {
                     try await Task.sleep(for: .milliseconds(100))
                     guard let self, self.aneRecordingID == id, self.isRecording else { return }
                     guard self.settings.transcriptionProvider == .localMLX, self.settings.localASRBackend == .ane else {
-                        self.aneDraftText = ""
+                        self.anePreview = nil
                         return
                     }
-                    let draftLanguage = self.settings.aneDraftsEnabled ? self.settings.localMLXLanguage : nil
-                    if draftLanguage == nil {
-                        self.aneDraftText = ""
-                        if lastByteOffset >= 30 * 32_000 { continue }
+                    let showDraft = self.settings.aneDraftsEnabled
+                    let confirmSegments = self.settings.aneConfirmSegmentsEnabled
+                    if !showDraft {
+                        self.anePreview = nil
+                        if !confirmSegments, lastByteOffset >= 30 * 32_000 { continue }
                     }
                     guard let snapshot = await self.audioRecorder.aneSnapshot(after: lastByteOffset) else { continue }
                     try Task.checkCancellation()
                     lastByteOffset = snapshot.endByteOffset
                     do {
-                        let text = try await QwenANERunner.shared.processPause(
-                            snapshot.pcm, endByteOffset: lastByteOffset, recordingID: id, draftLanguage: draftLanguage
+                        let preview = try await QwenANERunner.shared.processPause(
+                            snapshot.pcm, endByteOffset: lastByteOffset, recordingID: id,
+                            language: self.settings.localMLXLanguage, showDraft: showDraft, confirmSegments: confirmSegments
                         )
                         try Task.checkCancellation()
                         guard self.aneRecordingID == id, self.isRecording else { return }
-                        if let text, !text.isEmpty, self.settings.aneDraftsEnabled,
+                        if let preview, self.settings.aneDraftsEnabled,
                            self.settings.transcriptionProvider == .localMLX, self.settings.localASRBackend == .ane {
-                            self.aneDraftText = SpokenPunctuationFormatter.format(text)
-                            debugLog("ANE draft visible")
+                            self.anePreview = QwenANERecordingPreview(
+                                confirmed: SpokenPunctuationFormatter.format(preview.confirmed),
+                                draft: SpokenPunctuationFormatter.format(preview.draft)
+                            )
+                            debugLog("ANE preview visible: confirmed=\(!preview.confirmed.isEmpty), draft=\(!preview.draft.isEmpty)")
                         }
                     } catch is CancellationError {
                         return
@@ -1098,7 +1103,7 @@ class AppState: ObservableObject {
         let id = aneRecordingID
         aneRecordingID = nil
         if !keepCache {
-            aneDraftText = ""
+            anePreview = nil
             if let id, #available(macOS 15, *) {
                 Task { await QwenANERunner.shared.discardEncoding(for: id) }
             }
@@ -1310,7 +1315,7 @@ class AppState: ObservableObject {
                 Task { await QwenANERunner.shared.discardEncoding(for: recordingID) }
             }
             if session == deliverySession {
-                if useANE { aneDraftText = "" }
+                if useANE { anePreview = nil }
                 if !partialModelText.isEmpty { partialModelText = "" }
                 if activeFallbackModel != nil { activeFallbackModel = nil }
                 cursorContextTask?.cancel()
@@ -1453,7 +1458,9 @@ class AppState: ObservableObject {
                         try Task.checkCancellation()
                         processingStage = "Transcribing with Neural Engine…"
                     }
-                    rawTranscription = try await QwenANEAdapter(recordingID: recordingID).transcribe(
+                    rawTranscription = try await QwenANEAdapter(
+                        recordingID: recordingID, useConfirmedSegments: settings.aneConfirmSegmentsEnabled
+                    ).transcribe(
                         audioURL: aneAudioURL ?? audioURL, language: language, computeMode: settings.localMLXComputeMode
                     )
                     debugLog("ANE stop to raw transcript: \(stoppedAt.duration(to: .now))")
@@ -1492,7 +1499,7 @@ class AppState: ObservableObject {
             guard session == deliverySession else { return }
             try Task.checkCancellation()
             if useANE {
-                aneDraftText = ""
+                anePreview = nil
                 debugLog("ANE stop to final text ready: \(stoppedAt.duration(to: .now))")
             }
             debugLog("Inserting text...")
