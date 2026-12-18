@@ -409,6 +409,7 @@ class Settings: ObservableObject {
         static let doubaoAccessKey = "doubao_access_key"
         static let doubaoResourceId = "doubao_resource_id"
         static let doubaoLanguage = "doubao_language"
+        static let localASRBackend = "local_asr_backend"
         static let localMLXModel = "local_mlx_model"
         static let localMLXLanguage = "local_mlx_language"
         static let localMLXComputeMode = "local_mlx_compute_mode"
@@ -516,6 +517,17 @@ class Settings: ObservableObject {
 
     @Published var doubaoLanguage: String {
         didSet { defaults.set(doubaoLanguage, forKey: Keys.doubaoLanguage) }
+    }
+
+    enum LocalASRBackend: String, CaseIterable, Identifiable {
+        case mlx
+        case ane
+        var id: Self { self }
+        var title: String { self == .mlx ? "MLX" : ANEModelBundle.name }
+    }
+
+    @Published var localASRBackend: LocalASRBackend {
+        didSet { defaults.set(localASRBackend.rawValue, forKey: Keys.localASRBackend) }
     }
 
     @Published var localMLXModel: LocalMLXModel {
@@ -735,7 +747,7 @@ class Settings: ObservableObject {
         case .elevenlabs: return elevenlabsModel
         case .mistral: return mistralTranscriptionModel
         case .doubao: return "bigmodel"
-        case .localMLX: return localMLXModel.rawValue
+        case .localMLX: return localASRBackend == .ane ? ANEModelBundle.name : localMLXModel.rawValue
         }
     }
 
@@ -904,6 +916,7 @@ class Settings: ObservableObject {
         case .doubao:
             return !doubaoAppId.isEmpty && !doubaoAccessKey.isEmpty && !doubaoResourceId.isEmpty
         case .localMLX:
+            if localASRBackend == .ane { return ANEModelBundle.supported && ANEModelBundle.installed }
             return selectedLocalModelInstalled
         }
     }
@@ -927,6 +940,10 @@ class Settings: ObservableObject {
                 return "Doubao App ID, Access Key, and Resource ID required"
             }
         case .localMLX:
+            if localASRBackend == .ane {
+                if !ANEModelBundle.supported { return ANEModelBundle.unavailableMessage }
+                return ANEModelBundle.installed ? nil : ANEModelBundle.missingMessage
+            }
             if !selectedLocalModelInstalled {
                 return "Install the selected MLX model to transcribe offline"
             }
@@ -952,6 +969,7 @@ class Settings: ObservableObject {
         self.doubaoAccessKey = defaults.string(forKey: Keys.doubaoAccessKey) ?? ""
         self.doubaoResourceId = defaults.string(forKey: Keys.doubaoResourceId) ?? "volc.seedasr.sauc.duration"
         self.doubaoLanguage = defaults.string(forKey: Keys.doubaoLanguage) ?? "zh-CN"
+        self.localASRBackend = LocalASRBackend(rawValue: defaults.string(forKey: Keys.localASRBackend) ?? "") ?? .mlx
         let localModelRaw = defaults.string(forKey: Keys.localMLXModel) ?? LocalMLXModel.qwen3ASR06B4bit.rawValue
         self.localMLXModel = LocalMLXModel(rawValue: localModelRaw) ?? .qwen3ASR06B4bit
         let localLanguageRaw = defaults.string(forKey: Keys.localMLXLanguage) ?? LocalMLXLanguage.auto.rawValue

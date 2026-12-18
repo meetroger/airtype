@@ -563,6 +563,7 @@ class AppState: ObservableObject {
     }
 
     private var providerObserver: AnyCancellable?
+    private var localBackendObserver: AnyCancellable?
     private var floatingVisibilityObserver: AnyCancellable?
     private var focusActivationObserver: AnyCancellable?
 
@@ -613,6 +614,14 @@ class AppState: ObservableObject {
         providerObserver = settings.$transcriptionProvider.sink { [weak self] _ in
             Task { @MainActor in
                 self?.preconnectStreamingIfNeeded()
+            }
+        }
+        localBackendObserver = settings.$localASRBackend.removeDuplicates().dropFirst().sink { [weak self] _ in
+            guard let self, self.settings.transcriptionProvider == .localMLX else { return }
+            if self.isProcessing || self.isReviewing {
+                self.cancelProcessing()
+            } else if self.isRecording || self.isPreparingRecording {
+                self.cancelRecording()
             }
         }
         primaryLLMHealthTask = Task(priority: .utility) { [service = enhancementService] in
@@ -844,8 +853,12 @@ class AppState: ObservableObject {
             return
         }
         guard settings.isConfigured else {
-            debugLog("API key not configured")
-            lastError = settings.configurationError ?? "Please configure API keys in Settings"
+            let message = settings.configurationError ?? "Please configure API keys in Settings"
+            debugLog("Voice input unavailable: \(message)")
+            lastError = message
+            if settings.transcriptionProvider == .localMLX, settings.localASRBackend == .ane {
+                floatingWindowManager.show(with: self)
+            }
             return
         }
         // Set the intent before awaiting microphone permission so a key-up
@@ -1025,6 +1038,7 @@ class AppState: ObservableObject {
 
     private func prewarmLocalASRIfNeeded() {
         guard localDraftWorker == nil, settings.transcriptionProvider == .localMLX,
+              settings.localASRBackend == .mlx,
               settings.selectedLocalModelInstalled else { return }
         let recordingID = UUID()
         let modelID = settings.localMLXModel.repoID
@@ -1346,13 +1360,29 @@ class AppState: ObservableObject {
             case .doubao:
                 throw WhisperError.emptyRecording // Doubao is streaming-only; non-streaming path shouldn't reach here
             case .localMLX:
-                rawTranscription = try await mlxTranscriptionService.transcribe(
-                    audioURL: audioURL,
-                    model: settings.localMLXModel,
-                    language: settings.localMLXLanguage,
-                    computeMode: settings.localMLXComputeMode,
-                    installedModelIDs: Set(settings.localMLXInstalledModels)
-                )
+                if settings.localASRBackend == .ane {
+                    let language = settings.localMLXLanguage
+                    if #available(macOS 15, *), ANEModelBundle.supported {
+                        if !(await QwenANERunner.shared.isLoaded()) {
+                            try Task.checkCancellation()
+                            processingStage = "Loading Qwen3-ASR ANE model…"
+                        }
+                        try await QwenANERunner.shared.prepare()
+                        try Task.checkCancellation()
+                        processingStage = "Transcribing with Neural Engine…"
+                    }
+                    rawTranscription = try await QwenANEAdapter().transcribe(
+                        audioURL: audioURL, language: language, computeMode: settings.localMLXComputeMode
+                    )
+                } else {
+                    rawTranscription = try await mlxTranscriptionService.transcribe(
+                        audioURL: audioURL,
+                        model: settings.localMLXModel,
+                        language: settings.localMLXLanguage,
+                        computeMode: settings.localMLXComputeMode,
+                        installedModelIDs: Set(settings.localMLXInstalledModels)
+                    )
+                }
             }
 
             guard session == deliverySession else { return }
@@ -1376,6 +1406,7 @@ class AppState: ObservableObject {
             let finalText = try await prepareFinalText(from: transcription, mode: mode)
 
             // Step 3: Insert at cursor
+            guard session == deliverySession else { return }
             try Task.checkCancellation()
             debugLog("Inserting text...")
             streamOutput("\n--- Inserting at cursor ---")
@@ -1459,6 +1490,7 @@ class AppState: ObservableObject {
     private func startLocalDraftsIfNeeded() {
         stopLocalDrafts()
         guard settings.localDraftsEnabled, settings.transcriptionProvider == .localMLX,
+              settings.localASRBackend == .mlx,
               settings.selectedLocalModelInstalled else { return }
         let session = localDraftSession
         let worker: LocalDraftWorker

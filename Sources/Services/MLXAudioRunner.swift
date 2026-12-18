@@ -154,8 +154,10 @@ enum MLXAudioRunner {
         try Task.checkCancellation()
         let model = try await qwenModel(for: modelID)
         try Task.checkCancellation()
+        let inferenceStart = ContinuousClock.now
         let text = try generateTranscript(model: model, audio: audio, language: normalizeLanguage(languageCode))
         try Task.checkCancellation()
+        debugLog("MLX inference completed in \(inferenceStart.duration(to: .now))")
         if text.isEmpty {
             throw LocalMLXTranscriptionError.emptyRecording
         }
@@ -238,6 +240,7 @@ enum MLXAudioRunner {
         }
 
         debugLog("Loading MLX model: \(modelID)")
+        let loadStart = ContinuousClock.now
         modelLoadGeneration &+= 1
         let generation = modelLoadGeneration
         loadingModelID = modelID
@@ -251,6 +254,7 @@ enum MLXAudioRunner {
                 loadingQwenModelTask = nil
                 loadingModelID = nil
                 clearUnusedMemory(context: "after loading model")
+                debugLog("MLX model loaded in \(loadStart.duration(to: .now))")
             } catch {
                 guard generation == modelLoadGeneration else { return }
                 modelLoadError = error

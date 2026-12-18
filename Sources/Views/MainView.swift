@@ -337,7 +337,7 @@ struct MainView: View {
                 } else if settings.transcriptionProvider == .doubao {
                     doubaoSettings
                 } else if settings.transcriptionProvider == .localMLX {
-                    localMLXSettings
+                    localASRSettings
                 } else {
                     openaiTranscriptionSettings
                 }
@@ -520,6 +520,76 @@ struct MainView: View {
         }
     }
 
+    private var localASRSettings: some View {
+        Group {
+            SettingsCardRow(label: "Backend") {
+                Picker("", selection: $settings.localASRBackend) {
+                    ForEach(Settings.LocalASRBackend.allCases) { backend in
+                        Text(backend.title).tag(backend)
+                    }
+                }
+                .labelsHidden()
+            }
+            SettingsCardDivider()
+            SettingsCardRow(label: "Language") {
+                Picker("", selection: $settings.localMLXLanguage) {
+                    ForEach(LocalMLXLanguage.allCases) { language in
+                        Text(language.rawValue).tag(language)
+                    }
+                }
+                .labelsHidden()
+            }
+            SettingsCardDivider()
+            if settings.localASRBackend == .ane {
+                localANESettings
+            } else {
+                localMLXSettings
+            }
+        }
+    }
+
+    private var localANESettings: some View {
+        Group {
+            SettingsCardRow(label: "Compute") {
+                Text("Core ML · CPU + Neural Engine")
+            }
+            SettingsCardDivider()
+            SettingsCardRow(label: "Model Files") {
+                HStack {
+                    Text(ANEModelBundle.supported
+                         ? (ANEModelBundle.installed ? "Installed" : "Import required")
+                         : ANEModelBundle.unavailableMessage)
+                    Spacer()
+                    Button("Import Folder…") {
+                        let picker = NSOpenPanel()
+                        picker.canChooseDirectories = true
+                        picker.canChooseFiles = false
+                        picker.message = "Choose the general Qwen3-ASR 1.7B LUT8 Core ML model folder."
+                        picker.begin { response in
+                            if response == .OK, let url = picker.url {
+                                Task { await localModelManager.importANEModel(from: url) }
+                            }
+                        }
+                    }
+                    .disabled(!ANEModelBundle.supported || localModelManager.isImportingANE)
+                }
+            }
+            if let status = localModelManager.aneStatus {
+                SettingsCardDivider()
+                Text(status).font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+            }
+            if let error = localModelManager.aneError {
+                SettingsCardDivider()
+                Text(error).font(.system(size: 11)).foregroundStyle(Theme.statusRed)
+            }
+            SettingsCardDivider()
+            SettingsCardRow(label: "Model Source") {
+                Link("Standard ASR · 1.7B LUT8",
+                     destination: URL(string: "https://github.com/standard-voice/std_qwen3asr_ane/tree/b7e3906#install-and-transcribe")!)
+            }
+        }
+    }
+
     private var localMLXSettings: some View {
         Group {
             SettingsCardRow(label: "Model") {
@@ -530,15 +600,6 @@ struct MainView: View {
                 }
                 .labelsHidden()
                 .font(.system(size: 12, design: .monospaced))
-            }
-            SettingsCardDivider()
-            SettingsCardRow(label: "Language") {
-                Picker("", selection: $settings.localMLXLanguage) {
-                    ForEach(LocalMLXLanguage.allCases) { language in
-                        Text(language.rawValue).tag(language)
-                    }
-                }
-                .labelsHidden()
             }
             SettingsCardDivider()
             Toggle("Live transcription preview", isOn: $settings.localDraftsEnabled)

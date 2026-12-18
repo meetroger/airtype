@@ -7,6 +7,31 @@ final class LocalModelManager: ObservableObject {
     @Published var statusMessage: String?
     @Published var lastError: String?
 
+    @Published private(set) var isImportingANE = false
+    @Published private(set) var aneStatus: String?
+    @Published private(set) var aneError: String?
+
+    func importANEModel(from source: URL) async {
+        guard !isImportingANE else { return }
+        isImportingANE = true
+        aneError = nil
+        defer { isImportingANE = false }
+        do {
+            try await ANEModelBundle.install(from: source) { [weak self] status in
+                await self?.updateANEStatus(status)
+            }
+            if #available(macOS 15, *) { await QwenANERunner.shared.unload() }
+            aneStatus = "Installed \(ANEModelBundle.name)"
+        } catch {
+            aneStatus = nil
+            aneError = "Could not import Core ML model. \(error.localizedDescription)"
+        }
+    }
+
+    private func updateANEStatus(_ status: String) {
+        aneStatus = status
+    }
+
     func installSelectedModel(settings: Settings = .shared) async {
         guard !settings.selectedLocalModelInstalled else { return }
         isInstalling = true
