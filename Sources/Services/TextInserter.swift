@@ -145,8 +145,16 @@ struct DictationTarget {
 
     var applicationName: String { application.localizedName ?? "original app" }
 
-    /// Explicit Insert may return to the captured editor. Automatic delivery
-    /// never calls this: it must not steal focus while the user is working.
+    /// Automatic delivery may return from another app when it captured an
+    /// exact editor. A window alone cannot identify the original input field.
+    @MainActor
+    func restoreFocusAfterAppSwitch() async throws {
+        guard !usesWindowFallback,
+              let frontmost = NSWorkspace.shared.frontmostApplication,
+              frontmost.processIdentifier != application.processIdentifier else { return }
+        try await restoreFocus()
+    }
+
     @MainActor
     func restoreFocus() async throws {
         guard !application.isTerminated else { throw TextInsertionError.targetUnavailable }

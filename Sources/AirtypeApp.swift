@@ -1625,6 +1625,10 @@ class AppState: ObservableObject {
         let historyID = reviewHistoryID
         do {
             guard let target = dictationTarget else { throw TextInsertionError.targetUnavailable }
+            if !reviewed {
+                try await target.restoreFocusAfterAppSwitch()
+                guard session == deliverySession else { throw CancellationError() }
+            }
             try await textInserter.insert(text: text, target: target, learnEdits: !sessionIsTranslation)
             TranscriptionHistory.shared.save(text: text, inserted: true, id: historyID)
             // Clipboard settling can outlive cancellation or a new recording.
