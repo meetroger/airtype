@@ -26,10 +26,10 @@ final class MediaPlaybackPauser {
         }
     }
 
-    func resume(completion: @escaping @MainActor @Sendable () -> Void) {
+    func resume() {
         pendingPause?.cancel()
         pendingPause = nil
-        commands.resume(completion: completion)
+        commands.resume()
     }
 
     func shutDown() {
@@ -99,10 +99,9 @@ final class MediaPlaybackPauser {
             }
         }
 
-        func resume(completion: @escaping @MainActor @Sendable () -> Void) {
+        func resume() {
             queue.async {
                 self.resumePlayers()
-                DispatchQueue.main.async { completion() }
             }
         }
 

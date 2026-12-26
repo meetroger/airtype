@@ -1543,12 +1543,10 @@ class AppState: ObservableObject {
     }
 
     private func restoreDictationAudio() {
-        guard let session = dictationAudioSession else { return }
-        mediaPlaybackPauser.resume { [weak self] in
-            guard let self, self.dictationAudioSession == session else { return }
-            self.dictationAudioSession = nil
-            self.systemAudioMuter.restore()
-        }
+        guard dictationAudioSession != nil else { return }
+        dictationAudioSession = nil
+        mediaPlaybackPauser.resume()
+        systemAudioMuter.restore()
     }
 
     private func stopLocalDrafts() {
