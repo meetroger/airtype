@@ -76,15 +76,17 @@ final class SystemAudioMuter {
         }
         fade = Fade(volume: volume, target: target, lastValue: level)
         fadeTask = Task { [weak self] in
-            for step in 1...20 {
-                try? await Task.sleep(for: .milliseconds(25))
+            let start = ContinuousClock.now
+            let steps = 10
+            for step in 1...steps {
+                try? await Task.sleep(until: start + .milliseconds(step * 25), clock: .continuous)
                 guard !Task.isCancelled, let self, var fade = self.fade else { return }
                 // Respect volume changes made by the user during the fade.
                 guard fade.volume.read() == fade.lastValue else {
                     self.stopFade(restoreVolume: false)
                     return
                 }
-                guard fade.volume.write(target * Float32(step) / 20),
+                guard fade.volume.write(target * Float32(step) / Float32(steps)),
                       let actualLevel = fade.volume.read() else {
                     self.stopFade(restoreVolume: true)
                     return
