@@ -1281,6 +1281,7 @@ class AppState: ObservableObject {
             debugLog("Not recording, skipping")
             return
         }
+        restoreDictationAudio()
         let mode = recordingMode ?? .transcribe
         let session = deliverySession
         let stoppedAt = ContinuousClock.now
@@ -1301,10 +1302,6 @@ class AppState: ObservableObject {
                 if activeFallbackModel != nil { activeFallbackModel = nil }
                 cursorContextTask?.cancel()
                 cursorContextTask = nil
-                // A requested review is part of dictation. Release audio if a failure shows the preview.
-                if !isReviewing || lastError != nil {
-                    restoreDictationAudio()
-                }
             }
         }
 
